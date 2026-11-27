@@ -15,6 +15,7 @@
 ## 项目特点
 
 - **多音源支持** - 内置多个音源模块，**并发**请求（最多 7 个），命中即取消其余；单模块超时默认 5s，最坏延迟 ≈ 超时预算
+- **多源搜索** - `/search` 同时查**网易云 + 酷我**并合并去重：网易没版权的歌（周杰伦等）从酷我补上，点试听直接播酷我直链
 - **RESTful API** - 标准 HTTP 接口，易于集成
 - **模块化设计** - 可作为独立服务或 npm 包使用
 - **简单部署** - 支持 Vercel 一键部署
@@ -76,6 +77,8 @@ vercel deploy
 
 ```bash
 curl "http://localhost:3000/search?keyword=孤勇者&limit=10"
+# 只在指定源里搜
+curl "http://localhost:3000/search?keyword=晴天&sources=kuwo"
 ```
 
 **请求参数：**
@@ -84,25 +87,58 @@ curl "http://localhost:3000/search?keyword=孤勇者&limit=10"
 |------|------|------|------|
 | `keyword` | string | ✅ | 歌名 / 歌手 / 「歌手 歌名」（也可用 `q` / `s`） |
 | `limit` | number | ❌ | 返回条数，默认 10，最大 30 |
+| `sources` | string | ❌ | 逗号分隔的搜索源：`netease` / `kuwo`，默认两个都查（也可用 `source`） |
 
-响应里的 `id` 可直接喂给 `/match`：
+**多源说明（重要）**
+
+搜索默认并发查 **网易云 + 酷我**，合并去重后统一排序。原因很直接：
+
+> 网易云对周杰伦等歌手的曲库**没有版权**，这些歌在网易的检索结果里被直接降权甚至不返回，
+> 但音源模块（unm / gdmusic / byfuns…）能放出来 —— 因为播放走的是酷我等第三方曲库。
+> 所以「搜不到」不是排序问题，是**搜索源缺了一条**。补上酷我搜索后，同一批歌就能搜到了。
+
+两条链路的区别：
+
+| 来源 | 返回的 id | 播放方式 |
+|---|---|---|
+| `netease` | 网易云歌曲 ID | `/match?id=<id>`（走 unm 全平台音源） |
+| `kuwo` | `id` 为空，`sourceId` 是酷我 rid | `/resolve?source=kuwo&id=<rid>`（直接换直链） |
+
+响应里的 `source` 字段标明来源，`id` 非空的可直接喂给 `/match`：
 
 ```json
 {
   "code": 200,
   "message": "success",
   "data": {
-    "keyword": "孤勇者",
-    "total": 3,
+    "keyword": "周杰伦 晴天",
+    "total": 10,
+    "sources": ["netease", "kuwo"],
+    "stats": { "netease": 10, "kuwo": 10 },
     "songs": [
       {
-        "id": "1901371647",
-        "name": "孤勇者",
-        "artists": "陈奕迅",
-        "album": "孤勇者",
-        "cover": "http://p1.music.126.net/xxx.jpg",
-        "duration": 249000,
+        "id": "",
+        "source": "kuwo",
+        "sourceId": "228908",
+        "name": "晴天",
+        "artists": "周杰伦",
+        "album": "叶惠美",
+        "cover": "https://img2.kuwo.cn/star/albumcover/120/s3s94/93/211513640.jpg",
+        "duration": 269000,
         "pop": 100
+      },
+      {
+        "id": "1888354230",
+        "source": "netease",
+        "sourceId": "1888354230",
+        "name": "默 (Live)",
+        "artists": "李荣浩、周杰伦",
+        "album": "2021中国好声音 第1期",
+        "cover": "http://p1.music.126.net/xxx.jpg",
+        "duration": 133290,
+        "pop": 85,
+        "altSources": ["kuwo"],
+        "altId": "1234567"
       }
     ]
   }
@@ -111,9 +147,42 @@ curl "http://localhost:3000/search?keyword=孤勇者&limit=10"
 
 说明：
 
-- 数据源是网易云 `cloudsearch`，失败自动降级 `search/get/web`。
+- `netease` 走 `cloudsearch`，失败自动降级 `search/get/web`。
+- `kuwo` 走 `search.kuwo.cn/r.s`（返回 JS 字面量而非 JSON，解析器自数括号深度，因为字段值里会出现 `]`）。
 - 结果在服务端做过一次重排：歌名完全匹配 > 前缀匹配 > 关键词命中艺人名（按「、」拆项精确比较，避免「周杰伦.」这类搬运号冒充），最后用热度兜底。
-- 周杰伦等版权受限歌手，网易云检索本身会把这些歌压下去，搜不到原版属数据源行为，可直接填歌曲 ID。
+- 伴奏 / KTV / 铃声 / 纯音乐等衍生版本会降权（除非关键词里自己带了这些词）。
+- 同一首歌（歌名 + 前两位艺人相同）在两个源都出现时只保留一条，优先保留 `netease`（有 ID 能走全平台音源），另一条记在 `altSources` / `altId` 里。
+
+### 非网易源换直链
+
+```bash
+curl "http://localhost:3000/resolve?source=kuwo&id=228908"
+```
+
+**请求参数：**
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `source` | string | ✅ | 平台名，目前支持 `kuwo` |
+| `id` | string | ✅ | 该平台的歌曲 id（酷我 rid，纯数字，可带 `MUSIC_` 前缀） |
+
+```json
+{
+  "code": 200,
+  "message": "success",
+  "data": {
+    "url": "http://kw-er.kuwo.cn/xxx/resource/30106/trackmedia/M500000bYDlc2XxKLs.mp3",
+    "source": "kuwo",
+    "platform": "kuwo",
+    "quality": "full",
+    "bitrate": 128
+  }
+}
+```
+
+解析优先走酷我 `mobi.kuwo.cn` 加密接口（返回完整音频，实测「晴天」4.3MB / 4:29）；
+该接口不可用时降级到 `antiserver.kuwo.cn/anti.s`，此时 `quality` 为 `preview`
+—— 实测不少歌只返回 11 秒试听片段（约 180KB），前端会标注「仅试听片段」。
 
 ### 获取音乐链接
 
@@ -193,12 +262,15 @@ GET /inner/modules
       { "id": "bodian", "name": "网易云（bodian）", "note": "默认首选，出链最稳" },
       { "id": "kuwo", "name": "酷我音乐", "note": "出链稳定，VIP 曲覆盖好" },
       { "id": "qq", "name": "QQ 音乐", "note": "部分曲目需上游登录态，可能为空" }
-    ]
+    ],
+    "searchSources": ["netease", "kuwo"],
+    "resolveSources": ["kuwo"]
   }
 }
 ```
 
-`modules` 已按尝试优先级排序（`unm` 在最前）；`platforms` 是 `unm` 可指定的底层平台，供前端渲染选择框。
+`modules` 已按尝试优先级排序（`unm` 在最前）；`platforms` 是 `unm` 可指定的底层平台，供前端渲染选择框；
+`searchSources` 是 `/search` 的搜索源，`resolveSources` 是 `/resolve` 支持直接换直链的非网易源。
 
 #### 获取版本信息
 
@@ -221,12 +293,21 @@ GET /inner/version
 
 ```javascript
 const { matchID } = require('@neteasecloudmusicapienhanced/unblockmusic-utils');
+const { searchAllSources } = require('@neteasecloudmusicapienhanced/unblockmusic-utils/src/search');
+const { resolveBySource } = require('@neteasecloudmusicapienhanced/unblockmusic-utils/src/resolve');
 
 // 匹配歌曲（自动选择音源）
 const result = await matchID('123456');
 
 // 指定音源
 const result = await matchID('123456', 'unm');
+
+// 多源搜索（网易 + 酷我）
+const { songs, stats } = await searchAllSources('周杰伦 晴天', 10);
+// songs[0] = { source: 'kuwo', sourceId: '228908', name: '晴天', artists: '周杰伦', ... }
+
+// 非网易源换直链
+const playable = await resolveBySource('kuwo', '228908');
 
 console.log(result);
 // { code: 200, data: { url: "..." } }

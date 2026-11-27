@@ -10,7 +10,8 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { matchID, getAvailableModules, getMusicPlatforms } = require('./src/match');
-const { searchSongs } = require('./src/search');
+const { searchAllSources, SEARCH_SOURCES } = require('./src/search');
+const { resolveBySource, SUPPORTED_SOURCES } = require('./src/resolve');
 const logger = require('./src/logger');
 
 // 读取package.json获取版本号
@@ -34,7 +35,10 @@ app.get('/inner/modules', (req, res) => {
         // 按优先级排序（unm 在前），与自动模式的尝试顺序一致
         modules: getAvailableModules(),
         // unm 内部可选的平台：前端「在线测试」用它渲染 QQ/酷狗/酷我等选项
-        platforms: getMusicPlatforms()
+        platforms: getMusicPlatforms(),
+        // 搜索源（/search）与可直接换直链的非网易源（/resolve）
+        searchSources: SEARCH_SOURCES,
+        resolveSources: SUPPORTED_SOURCES
       }
     });
   } catch (error) {
@@ -58,7 +62,8 @@ app.get('/inner/version', (req, res) => {
   });
 });
 
-// 按歌名/歌手搜索，前端「在线测试」用它把关键词换成歌曲 ID
+// 按歌名/歌手搜索，前端「在线测试」用它把关键词换成可播放的歌曲
+// 默认走多源（网易 + 酷我）：网易没版权的歌只能从酷我搜到。
 app.get('/search', async (req, res) => {
   const keyword = req.query.keyword || req.query.q || req.query.s;
   if (!keyword || !String(keyword).trim()) {
@@ -69,14 +74,23 @@ app.get('/search', async (req, res) => {
     });
   }
 
+  // ?sources=netease / ?sources=netease,kuwo / ?source=kuwo，默认全部
+  const rawSources = req.query.sources || req.query.source;
+  const sources = String(rawSources || '')
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => SEARCH_SOURCES.includes(item));
+
   try {
-    const songs = await searchSongs(keyword, req.query.limit);
+    const { songs, stats } = await searchAllSources(keyword, req.query.limit, { sources });
     res.json({
       code: 200,
       message: 'success',
       data: {
         keyword: String(keyword),
         total: songs.length,
+        sources: sources.length > 0 ? sources : SEARCH_SOURCES,
+        stats,
         songs
       }
     });
@@ -86,6 +100,41 @@ app.get('/search', async (req, res) => {
       message: error.message,
       data: null
     });
+  }
+});
+
+// 非网易源换直链：酷我 rid -> mp3 直链。
+// 网易没版权的歌在 /search 里标记 source=kuwo，前端点试听打这个接口。
+app.get('/resolve', async (req, res) => {
+  const source = req.query.source;
+  const id = req.query.id || req.query.rid;
+
+  if (!source) {
+    return res.json({ code: 400, message: 'Missing source parameter', data: null });
+  }
+  if (!id) {
+    return res.json({ code: 400, message: 'Missing id parameter', data: null });
+  }
+
+  try {
+    const result = await resolveBySource(source, id);
+    if (!result.ok) {
+      return res.json({ code: 500, message: result.message, data: null });
+    }
+    res.json({
+      code: 200,
+      message: 'success',
+      data: {
+        url: result.url,
+        source: result.source,
+        platform: result.source,
+        // full = 完整音频（mobi 接口）；preview = 只有试听片段（anti.s 降级）
+        quality: result.quality,
+        bitrate: result.bitrate
+      }
+    });
+  } catch (error) {
+    res.json({ code: 500, message: error.message, data: null });
   }
 });
 
