@@ -13,6 +13,10 @@ jobs:
   publish:
     name: Publish to npm
     runs-on: ubuntu-latest
+    # Only the upstream repository owns the npm package and its provenance
+    # credentials. Forks (and their `package.json`-touching pushes) skip it
+    # instead of failing without an npm token.
+    if: github.repository == 'NeteaseCloudMusicApiEnhanced/UnblockNeteaseMusic-utils'
 
     permissions:
       contents: write
