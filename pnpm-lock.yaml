@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@unblockneteasemusic/server':
-        specifier: ^0.28.0
-        version: 0.28.0
+        specifier: ^0.29.0
+        version: 0.29.0
       axios:
         specifier: ^1.16.1
         version: 1.16.1
@@ -30,8 +30,8 @@ importers:
 
 packages:
 
-  '@unblockneteasemusic/server@0.28.0':
-    resolution: {integrity: sha512-FLXNEMc9ItoAhhhemxKJzpJ+9DkWsfnxE5PYTCIzqZarYVUCxeKKEf0CwGeUeIW35z1Ekl0wFU4l10RDWVCr4A==}
+  '@unblockneteasemusic/server@0.29.0':
+    resolution: {integrity: sha512-uHeUcFuvk1FZMuWSGIdG4mx/dACNqgi4cU5g0VHmC+yvFxsV0GHOmAfMQPw9TYV9ti7CVH8A9x51Iust5PqLFA==}
     engines: {node: '>= 12'}
     hasBin: true
 
@@ -669,7 +669,7 @@ packages:
 
 snapshots:
 
-  '@unblockneteasemusic/server@0.28.0':
+  '@unblockneteasemusic/server@0.29.0':
     dependencies:
       node-windows: 1.0.0-beta.8
       pino: 6.14.0

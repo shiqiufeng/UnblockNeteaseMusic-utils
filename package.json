@@ -22,6 +22,10 @@
   "bin": "index.js",
   "author": "unblockmusic-utils",
   "license": "MIT",
+  "packageManager": "pnpm@9.15.9",
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "@unblockneteasemusic/server": "^0.29.0",
     "axios": "^1.16.1",
