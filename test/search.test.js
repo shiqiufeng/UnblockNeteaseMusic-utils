@@ -1,9 +1,11 @@
-// Hermetic unit tests for src/search.js
+// Hermetic unit tests for src/search-parse.js
 //
 // Run with: npm run test:unit
 //
-// Only the pure helpers are covered (payload mapping / ranking / limit
-// clamping). searchSongs() itself hits music.163.com and is exercised by hand.
+// Only the pure helpers are covered (payload mapping / ranking / merge / limit
+// clamping). They live in a dependency-free module (src/search-parse.js) so the
+// suite runs in CI without `npm install`; src/search.js owns the HTTP calls and
+// is exercised by hand.
 
 const { test } = require('node:test')
 const assert = require('node:assert')
@@ -19,7 +21,7 @@ const {
   normalizeLimit,
   DEFAULT_LIMIT,
   MAX_LIMIT,
-} = require('../src/search')
+} = require('../src/search-parse')
 
 // A trimmed copy of a real cloudsearch/pc response.
 const cloudsearchPayload = {
@@ -244,4 +246,27 @@ test('rankSongs mixes sources on one scale and honours an artist token', () => {
 
   const ranked = rankSongs(songs, '周杰伦 晴天')
   assert.strictEqual(ranked[0].sourceId, 'k1', 'the kuwo original outranks the netease cover')
+})
+
+test('rankSongs lifts the artist that owns most rows of the same title', () => {
+  // 真实案例：搜「稻香」，网易第一条是艺人「Lie」的搬运版（歌名精确匹配 +
+  // 热度满分），酷我那边周杰伦占了好几条。频次判据要把周杰伦顶上来。
+  const songs = [
+    { id: 'n1', source: 'netease', name: '稻香', artists: 'Lie', pop: 100 },
+    { sourceId: 'k1', source: 'kuwo', name: '稻香', artists: '周杰伦', pop: 100 },
+    { sourceId: 'k2', source: 'kuwo', name: '稻香', artists: '周杰伦、林俊杰', pop: 80 },
+    { sourceId: 'k3', source: 'kuwo', name: '稻香', artists: '周杰伦、派伟俊', pop: 70 },
+  ]
+
+  const ranked = rankSongs(songs, '稻香')
+  assert.strictEqual(ranked[0].artists, '周杰伦', 'the repeated artist wins')
+})
+
+test('rankSongs leaves a single-artist-per-title result alone', () => {
+  // 频次全为 1 时不该扰动顺序（「孤勇者」这种各家只有一条的情况）
+  const songs = [
+    { id: 'a', source: 'netease', name: '孤勇者', artists: '陈奕迅', pop: 100 },
+    { id: 'b', source: 'netease', name: '孤勇者', artists: '哦漏', pop: 95 },
+  ]
+  assert.deepStrictEqual(rankSongs(songs, '孤勇者').map((s) => s.id), ['a', 'b'])
 })

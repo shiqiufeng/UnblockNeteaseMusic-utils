@@ -313,6 +313,9 @@ console.log(result);
 // { code: 200, data: { url: "..." } }
 ```
 
+> `src/search-parse.js` 是纯函数（解析 / 排序 / 合并），不 require 任何第三方包，
+> 因此单元测试可以在零依赖环境下运行；`src/search.js` 负责 HTTP 请求。
+
 ## ⚙️ 配置
 
 ### 环境变量
