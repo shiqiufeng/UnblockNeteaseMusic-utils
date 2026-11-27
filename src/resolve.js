@@ -19,7 +19,7 @@ const MOBI_HEADERS = { 'User-Agent': 'okhttp/3.10.0' };
 // 酷我客户端参数（UNM 一直在用的那套），corp/source 不对会拿不到链接
 const MOBI_TEMPLATE =
   'user=0&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk' +
-  '&p2p=1&type=convert_url2&sig=0&format=mp3&rid=';
+  '&p2p=1&type=convert_url2&sig=0&format=';
 
 /**
  * 复用 UNM SDK 自带的三重 DES 实现，把 mobi 的查询串加密成 base64。
@@ -63,14 +63,40 @@ async function fetchText(url, headers, timeout) {
   return String(response.data || '').trim();
 }
 
+// 低于这个码率基本可以认定是「试听片段」而不是整首歌。
+// 实测酷我对海外 IP 会返回 bitrate=6（约 3~16 秒），国内/香港返回 128 或 2000。
+const PREVIEW_BITRATE_THRESHOLD = 32;
+
 /**
- * mobi 路径：返回完整音频（几 MB），是 UNM kuwo provider 实际在用的接口。
+ * 解析 mobi 的 key=value 响应。
+ * 形如 `format=mp3\nbitrate=128\nurl=http://...mp3?bitrate$128...`
+ * @param {string} body
+ * @returns {{url: string, bitrate: number|null, format: string} | null}
+ */
+function parseMobiBody(body) {
+  const urlMatch = body.match(/url=(https?:\/\/[^\s]+)/);
+  if (!urlMatch) {
+    return null;
+  }
+  const bitrateMatch = body.match(/bitrate=(\d+)/);
+  const formatMatch = body.match(/format=(\w+)/);
+  return {
+    url: urlMatch[1],
+    bitrate: bitrateMatch ? Number(bitrateMatch[1]) : null,
+    format: formatMatch ? formatMatch[1] : 'mp3',
+  };
+}
+
+/**
+ * mobi 路径：返回完整音频，是 UNM kuwo provider 实际在用的接口。
  *
- * 响应是 `format=mp3\nbitrate=128\nurl=http://...mp3?bitrate$128...` 这种
- * key=value 文本，不是 JSON，所以只能从 `url=` 后面正则取。
+ * 先要 `flac|mp3`（无损优先），失败或明显降级再单独要 `mp3`。
+ * 这里必须校验码率：实测同一个 rid 在酷我香港节点返回 bitrate=2000 的
+ * 55MB FLAC，在美东节点却返回 bitrate=6 的十几 KB 片段 —— 不校验就会
+ * 把 3 秒试听当成整首播给用户。
  *
  * @param {string} id 酷我 rid（纯数字）
- * @returns {Promise<{url: string, quality: 'full', bitrate: number|null} | null>}
+ * @returns {Promise<{url: string, quality: 'full'|'preview', bitrate: number|null, format: string} | null>}
  */
 async function resolveKuwoFull(id) {
   const cipher = loadKuwoCipher();
@@ -79,28 +105,47 @@ async function resolveKuwoFull(id) {
     return null;
   }
 
-  try {
-    const query = MOBI_TEMPLATE + id;
-    const body = await fetchText(
-      'http://mobi.kuwo.cn/mobi.s?f=kuwo&q=' + cipher.encryptQuery(query),
-      MOBI_HEADERS,
-      RESOLVE_TIMEOUT_MS
-    );
-    const match = body.match(/url=(https?:\/\/[^\s]+)/);
-    if (!match) {
-      logger.error(`kuwo mobi returned no url for ${id}: ${body.slice(0, 120)}`);
-      return null;
+  const attempts = ['flac|mp3', 'mp3'];
+  let best = null;
+
+  for (const formats of attempts) {
+    try {
+      const query = MOBI_TEMPLATE + formats + '&rid=' + id;
+      const body = await fetchText(
+        'http://mobi.kuwo.cn/mobi.s?f=kuwo&q=' + cipher.encryptQuery(query),
+        MOBI_HEADERS,
+        RESOLVE_TIMEOUT_MS
+      );
+      const parsed = parseMobiBody(body);
+      if (!parsed) {
+        logger.error(`kuwo mobi returned no url for ${id}: ${body.slice(0, 120)}`);
+        continue;
+      }
+
+      const isPreview =
+        parsed.bitrate !== null && parsed.bitrate < PREVIEW_BITRATE_THRESHOLD;
+      const candidate = {
+        url: parsed.url,
+        quality: isPreview ? 'preview' : 'full',
+        bitrate: parsed.bitrate,
+        format: parsed.format,
+      };
+
+      // 拿到完整音频就可以停了；只有降级片段时继续尝试下一个 format 组合
+      if (candidate.quality === 'full') {
+        return candidate;
+      }
+      if (!best) {
+        best = candidate;
+      }
+    } catch (error) {
+      logger.error(
+        `kuwo mobi failed for ${id} (${formats}): ${(error && error.message) || error}`
+      );
     }
-    const bitrateMatch = body.match(/bitrate=(\d+)/);
-    return {
-      url: match[1],
-      quality: 'full',
-      bitrate: bitrateMatch ? Number(bitrateMatch[1]) : null,
-    };
-  } catch (error) {
-    logger.error(`kuwo mobi failed for ${id}: ${(error && error.message) || error}`);
-    return null;
   }
+
+  return best;
 }
 
 /**
@@ -117,7 +162,7 @@ async function resolveKuwoPreview(id) {
   try {
     const body = await fetchText(url, HEADERS, RESOLVE_TIMEOUT_MS);
     if (/^https?:\/\/\S+$/i.test(body) && /kuwo\.cn|kw-|sycdn/i.test(body)) {
-      return { url: body, quality: 'preview', bitrate: null };
+      return { url: body, quality: 'preview', bitrate: null, format: 'mp3' };
     }
     logger.error(`kuwo anti.s returned non-url for ${id}: ${body.slice(0, 120)}`);
     return null;
@@ -182,6 +227,7 @@ async function resolveBySource(source, id) {
       source: 'kuwo',
       quality: resolved.quality,
       bitrate: resolved.bitrate,
+      format: resolved.format,
     };
   }
 

@@ -133,9 +133,10 @@ app.get('/resolve', async (req, res) => {
         url: result.url,
         source: result.source,
         platform: result.source,
-        // full = 完整音频（mobi 接口）；preview = 只有试听片段（anti.s 降级）
+        // full = 完整音频；preview = 只有试听片段（酷我对海外 IP 会降级）
         quality: result.quality,
-        bitrate: result.bitrate
+        bitrate: result.bitrate,
+        format: result.format
       }
     });
   } catch (error) {

@@ -439,9 +439,14 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
         .then(function(r) { return r.json(); })
         .then(function(data) {
           if (data.code === 200 && data.data && data.data.url) {
-            var qualityNote = data.data.quality === 'preview' ? ' · 仅试听片段' : '';
-            renderPlayer(resultDiv, data.data.url, song,
-              '酷我（kuwo）', ' · 直链，未经过网易' + qualityNote);
+            var d = data.data;
+            var qualityNote = '';
+            if (d.quality === 'preview') {
+              qualityNote = ' · 仅试听片段（该曲在此服务器被降级）';
+            } else if (d.bitrate) {
+              qualityNote = ' · ' + d.bitrate + 'kbps' + (d.format ? ' ' + d.format : '');
+            }
+            renderPlayer(resultDiv, d.url, song, '酷我（kuwo）', ' · 直链，未经过网易' + qualityNote);
           } else {
             resultDiv.innerHTML = '<span style="color: var(--accent);">' +
               escapeHtml(data.message || '酷我直链解析失败') + '</span>';
