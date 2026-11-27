@@ -15,9 +15,30 @@ const { getUnblockModuleTimeoutMs } = require('../src/match');
  * @returns {string|null} 音乐URL或null
  */
 
+// 默认平台顺序：bodian / kuwo 实测出链最稳（300~700ms 命中，VIP 曲也能出直链）；
+// pyncmd / qq / kugou / migu 受上游登录态限制，可能返回空 vkey 或 30020，
+// 保留在列表里不增加延迟（SDK 内部并发跑，命中即取消），等上游恢复后自动生效。
+const DEFAULT_PLATFORMS = ['bodian', 'kuwo', 'pyncmd', 'qq', 'kugou', 'migu'];
+
+/**
+ * 把 options.platform 归一化成 SDK 要的数组。
+ * 支持 'qq' / 'qq,kugou' / ['qq','kugou']；为空时回落到默认平台列表。
+ * @param {string|string[]|undefined} platform
+ * @returns {string[]}
+ */
+function resolvePlatforms(platform) {
+    const raw = Array.isArray(platform)
+        ? platform
+        : typeof platform === 'string'
+            ? platform.split(',')
+            : [];
+    const list = raw.map((name) => String(name).trim().toLowerCase()).filter(Boolean);
+    return list.length ? [...new Set(list)] : DEFAULT_PLATFORMS;
+}
+
 module.exports = {
     async unm(id, options = {}) {
-        const { signal } = options;
+        const { signal, platform } = options;
         const timeoutMs = getUnblockModuleTimeoutMs();
         let timer = null;
         const deadline = new Promise((resolve) => {
@@ -28,11 +49,10 @@ module.exports = {
         });
 
         // 源列表顺序 = SDK 内部 Promise.any 的尝试顺序。
-        // bodian / kuwo 实测稳定（VIP 曲也能出直链，300~700ms）；
-        // pyncmd / qq / kugou / migu 目前上游对会员曲返回空 vkey 或 30020，
-        // 保留在列表里不增加延迟（SDK 并发跑，命中即取消），等上游恢复自动生效。
+        // 显式传入 ?platform=qq 时就只跑该平台；否则跑默认多平台列表。
+        const sources = resolvePlatforms(platform);
         const sdkPromise = Promise.resolve()
-            .then(() => match(id, ['bodian', 'kuwo', 'pyncmd', 'qq', 'kugou', 'migu']))
+            .then(() => match(id, sources))
             .catch((error) => {
                 if (!signal || !signal.aborted) {
                     logger.error(`unm error: ${(error && error.message) || error}`);

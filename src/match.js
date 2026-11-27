@@ -83,6 +83,60 @@ function getAvailableModules() {
 }
 
 /**
+ * `unm` 模块内部的真实音源平台（对应 @unblockneteasemusic/server 的
+ * providers）。模块名（byfuns/gdmusic/…）只说明「哪个聚合服务」，这里才是
+ * 「从哪个平台的曲库取直链」——前端的选择框和 ?platform= 参数都以此为准。
+ *
+ * note 是实测备注，会随 /inner/modules 一起下发，避免用户误以为选了就一定
+ * 能出链（QQ/酷狗/咪咕受上游登录态限制，部分曲目返回空 vkey 或 30020）。
+ */
+const MUSIC_PLATFORMS = [
+  { id: 'bodian', name: '网易云（bodian）', note: '默认首选，出链最稳' },
+  { id: 'kuwo', name: '酷我音乐', note: '出链稳定，VIP 曲覆盖好' },
+  { id: 'qq', name: 'QQ 音乐', note: '部分曲目需上游登录态，可能为空' },
+  { id: 'kugou', name: '酷狗音乐', note: '会员曲常返回 30020' },
+  { id: 'migu', name: '咪咕音乐', note: '部分曲目可用' },
+  { id: 'pyncmd', name: 'pyncmd', note: '第三方网易云代理' },
+  { id: 'joox', name: 'JOOX', note: '东南亚曲库' },
+  { id: 'bilibili', name: '哔哩哔哩（音频）', note: 'MV / 翻唱资源' },
+  { id: 'bilivideo', name: 'B 站视频音轨', note: 'B 站视频源' },
+  { id: 'youtube', name: 'YouTube', note: '需要外网可达' },
+  { id: 'youtubedl', name: 'youtube-dl', note: '需要本机安装 youtube-dl' },
+  { id: 'ytdlp', name: 'yt-dlp', note: '需要本机安装 yt-dlp' },
+];
+
+const PLATFORM_IDS = MUSIC_PLATFORMS.map((p) => p.id);
+
+/**
+ * 平台元数据（副本），供 /inner/modules 下发给前端。
+ * @returns {Array<{id:string,name:string,note:string}>}
+ */
+function getMusicPlatforms() {
+  return MUSIC_PLATFORMS.map((p) => ({ ...p }));
+}
+
+/**
+ * 归一化 ?platform=：支持 "qq" / "qq,kugou" / ["qq","kugou"]。
+ * 未知名字直接丢弃（交给下面校验），空值返回 null 表示「用默认平台列表」。
+ * @param {string|string[]|null|undefined} platform
+ * @returns {string[]|null}
+ */
+function normalizePlatform(platform) {
+  if (Array.isArray(platform)) {
+    const list = platform.map((p) => String(p).trim().toLowerCase()).filter(Boolean);
+    return list.length ? [...new Set(list)] : null;
+  }
+  if (typeof platform === 'string') {
+    const list = platform
+      .split(',')
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean);
+    return list.length ? [...new Set(list)] : null;
+  }
+  return null;
+}
+
+/**
  * 加载模块（带缓存）
  * @param {string} moduleName - 模块名称
  * @returns {Function|null} 模块函数或null
@@ -152,9 +206,10 @@ function loadModule(moduleName) {
  * @param {Function} moduleFunc - the module function
  * @param {string} id - NeteaseCloudMusic song id
  * @param {AbortSignal} [signal] - aborts the underlying request
+ * @param {string[]|null} [platform] - 仅 unm 使用：指定底层平台，如 ['qq']
  * @returns {Promise<string|null>} music URL or null
  */
-function callModuleWithTimeout(moduleName, moduleFunc, id, signal) {
+function callModuleWithTimeout(moduleName, moduleFunc, id, signal, platform) {
   const timeoutMs = getUnblockModuleTimeoutMs();
   let timer = null;
   const timeoutPromise = new Promise((resolve) => {
@@ -168,7 +223,7 @@ function callModuleWithTimeout(moduleName, moduleFunc, id, signal) {
   });
 
   const callPromise = Promise.resolve()
-    .then(() => moduleFunc(id, { signal }))
+    .then(() => moduleFunc(id, { signal, platform }))
     .then((url) => (url && url !== null ? url : null))
     .catch((error) => {
       // Aborted requests are expected (another source won); do not log them.
@@ -186,18 +241,65 @@ function callModuleWithTimeout(moduleName, moduleFunc, id, signal) {
 }
 
 /**
+ * 指定平台失败时的提示：把「为什么取不到」说清楚，而不是一句笼统的 500。
+ * @param {string[]} platforms
+ * @param {string} source
+ * @returns {string}
+ */
+function buildPlatformFailureMessage(platforms, source) {
+  const notes = [];
+  const hasQqCookie = Boolean(process.env.QQ_COOKIE || process.env.NEW_QQ_COOKIE);
+  if (platforms.includes('qq') && !hasQqCookie) {
+    notes.push('qq 需要在环境中配置 QQ_COOKIE（QQ 音乐网页版 cookie）');
+  }
+  if (platforms.includes('kugou')) {
+    notes.push('kugou 上游 trackercdn 接口目前普遍返回 30020');
+  }
+  if (notes.length === 0) {
+    notes.push('该平台暂无可用直链，可改用 platform=kuwo 或 platform=bodian');
+  }
+  return `No available source found from ${source} (platform: ${platforms.join(', ')}); ${notes.join('；')}`;
+}
+
+/**
  * 匹配歌曲ID并返回可用的音乐URL
  * @param {string} id - 网易云音乐歌曲ID
  * @param {string} source - 指定的音源模块名称（可选）
+ * @param {string|string[]} platform - 底层平台（仅 unm 支持，如 'qq' / ['qq','kugou']）
  * @returns {Object} 包含code、message和data的对象
  */
-async function matchID(id, source = null) {
+async function matchID(id, source = null, platform = null) {
   if (!id) {
     return {
       code: 400,
       message: 'Missing id parameter',
       data: null
     };
+  }
+
+  // ?platform= 只对 unm 有意义：其他聚合模块内部没有平台概念，硬塞会得到
+  // 「任意平台」的结果，反而误导调用方。因此这里显式收窄 / 报错。
+  const wantedPlatforms = normalizePlatform(platform);
+  if (wantedPlatforms) {
+    const unknown = wantedPlatforms.filter((name) => !PLATFORM_IDS.includes(name));
+    if (unknown.length) {
+      return {
+        code: 400,
+        message: `Unknown platform: ${unknown.join(', ')} (available: ${PLATFORM_IDS.join(', ')})`,
+        data: null
+      };
+    }
+    if (source && source !== 'unm') {
+      return {
+        code: 400,
+        message: `platform only applies to the unm module, not ${source}`,
+        data: null
+      };
+    }
+    if (!source) {
+      // 指定平台却没有指定模块 → 等价于「用 unm 的指定平台」
+      source = 'unm';
+    }
   }
 
   // 如果指定了特定音源
@@ -223,22 +325,34 @@ async function matchID(id, source = null) {
 
     const controller = new AbortController();
     try {
-      const url = await callModuleWithTimeout(source, moduleFunc, id, controller.signal);
+      const url = await callModuleWithTimeout(
+        source,
+        moduleFunc,
+        id,
+        controller.signal,
+        wantedPlatforms
+      );
 
       if (url) {
+        const data = {
+          url: url,
+          source: source
+        };
+        if (wantedPlatforms) {
+          data.platform = wantedPlatforms;
+        }
         return {
           code: 200,
           message: 'success',
-          data: {
-            url: url,
-            source: source
-          }
+          data
         };
       }
 
       return {
         code: 500,
-        message: `No available source found from ${source}`,
+        message: wantedPlatforms
+          ? buildPlatformFailureMessage(wantedPlatforms, source)
+          : `No available source found from ${source}`,
         data: null
       };
     } finally {
@@ -302,6 +416,8 @@ module.exports = {
   matchID,
   getUnblockModuleTimeoutMs,
   getAvailableModules,
+  getMusicPlatforms,
+  normalizePlatform,
   UNBLOCK_MODULE_TIMEOUT_MS,
   DEFAULT_MODULE_TIMEOUT_MS
 };

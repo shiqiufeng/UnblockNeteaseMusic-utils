@@ -68,11 +68,11 @@
 
     <section class="block">
       <h2>在线测试</h2>
-      <p>输入网易云音乐歌曲 ID 进行测试：</p>
+      <p>输入网易云音乐歌曲 ID 进行测试（音源可选具体平台，如 QQ 音乐、酷狗、酷我）：</p>
       <div class="test-form">
         <input type="text" id="song-id" placeholder="歌曲 ID，如：2756058128" />
         <select id="source-select">
-          <option value="">自动选择音源</option>
+          <option value="">自动选择音源（全部并发）</option>
         </select>
         <button onclick="testMatch()">测试</button>
       </div>
@@ -83,20 +83,27 @@
       <h2>API 接口</h2>
       <ul class="links">
         <li><a href="/match?id=2756058128" target="_blank">GET /match - 获取音乐链接（自动音源）</a></li>
-        <li><a id="api-example-link" href="/match?id=2756058128&source=" target="_blank">GET /match?source=[模块名] - 指定音源</a></li>
+        <li><a id="api-example-link" href="/match?id=2756058128&source=unm&platform=qq" target="_blank">GET /match?source=unm&platform=qq - 指定平台（QQ 音乐）</a></li>
+        <li><a href="/match?id=2756058128&source=unm&platform=kuwo" target="_blank">GET /match?source=unm&platform=kuwo - 指定平台（酷我）</a></li>
+        <li><a href="/match?id=2756058128&source=unm&platform=kugou" target="_blank">GET /match?source=unm&platform=kugou - 指定平台（酷狗）</a></li>
       </ul>
       <h3 style="margin: 16px 0 8px; font-size: 15px; font-weight: 600;">POST 请求示例：</h3>
       <pre><code>curl -X POST {origin}/match \
   -H "Content-Type: application/json" \
-  -d '{"id": "2756058128", "source": "[模块名]"}</code></pre>
+  -d '{"id": "2756058128", "source": "unm", "platform": "qq"}</code></pre>
     </section>
 
     <section class="block">
       <h2>可用音源模块</h2>
-      <ul class="links">
+      <h3 style="margin: 4px 0 8px; font-size: 15px; font-weight: 600;">内置平台（unm 直连，用 platform 指定）</h3>
+      <ul class="links" id="platform-list">
+        <li><span style="color: var(--muted);">正在加载平台列表...</span></li>
+      </ul>
+      <h3 style="margin: 16px 0 8px; font-size: 15px; font-weight: 600;">第三方聚合模块（用 source 指定）</h3>
+      <ul class="links" id="module-list">
         <li><span style="color: var(--muted);">正在加载模块列表...</span></li>
       </ul>
-      <p style="margin-top: 12px; color: var(--muted); font-size: 13px;">系统会自动尝试所有可用模块，直到找到可用的音乐链接。</p>
+      <p style="margin-top: 12px; color: var(--muted); font-size: 13px;">不指定时并发尝试全部模块，返回优先级最高的可用链接；指定 platform 时只走 unm 的该平台。</p>
     </section>
 
     <section class="block">
@@ -143,14 +150,12 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
           document.getElementById('version').textContent = 'v0.1.4';
         });
 
-      // 从API获取可用模块列表
+      // 从API获取可用模块与平台列表
       fetch('/inner/modules')
         .then(function(r) { return r.json(); })
         .then(function(data) {
-          var modules = data && data.data && data.data.modules;
-          if (modules && modules.length > 0) {
-            populateModules(modules);
-          }
+          var d = (data && data.data) || {};
+          populateSources(d.modules || [], d.platforms || []);
         })
         .catch(function() {
           console.warn('Failed to load modules list');
@@ -162,42 +167,100 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
       });
     }
 
-    function populateModules(modules) {
-      // 更新测试表单的下拉选择框
-      var select = document.getElementById('source-select');
-      var firstOption = select.querySelector('option[value=""]');
-      select.innerHTML = '';
-      select.appendChild(firstOption);
-      modules.forEach(function(module) {
-        var option = document.createElement('option');
-        option.value = module;
-        option.textContent = module.charAt(0).toUpperCase() + module.slice(1);
-        select.appendChild(option);
-      });
+    // 模块的中文名（缺失时退化为首字母大写）
+    var MODULE_LABELS = {
+      unm: '网易云内置平台（多源聚合）',
+      gdmusic: 'GD Studio',
+      byfuns: 'Byfuns',
+      ddyr: 'Ddyr',
+      msls: 'Msls',
+      oi: 'Oi',
+      qijieya: 'Qijieya'
+    };
 
-      // 更新可用音源模块列表
-      var modulesList = document.querySelector('.block:nth-of-type(4) ul.links');
+    function moduleLabel(name) {
+      return MODULE_LABELS[name] || (name.charAt(0).toUpperCase() + name.slice(1));
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, function(c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    function populateSources(modules, platforms) {
+      // 在线测试的下拉：自动 / 指定平台（unm 直连）/ 指定聚合模块
+      var select = document.getElementById('source-select');
+      select.innerHTML = '';
+
+      var auto = document.createElement('option');
+      auto.value = '';
+      auto.textContent = '自动选择音源（全部并发）';
+      select.appendChild(auto);
+
+      if (platforms.length > 0) {
+        var platformGroup = document.createElement('optgroup');
+        platformGroup.label = '指定平台（unm 直连）';
+        platforms.forEach(function(platform) {
+          var option = document.createElement('option');
+          option.value = 'platform:' + platform.id;
+          option.textContent = platform.name;
+          if (platform.note) {
+            option.title = platform.note;
+          }
+          platformGroup.appendChild(option);
+        });
+        select.appendChild(platformGroup);
+      }
+
+      if (modules.length > 0) {
+        var moduleGroup = document.createElement('optgroup');
+        moduleGroup.label = '第三方聚合模块';
+        modules.forEach(function(module) {
+          var option = document.createElement('option');
+          option.value = 'module:' + module;
+          option.textContent = moduleLabel(module);
+          moduleGroup.appendChild(option);
+        });
+        select.appendChild(moduleGroup);
+      }
+
+      // 平台列表区块
+      var platformList = document.getElementById('platform-list');
+      if (platformList) {
+        platformList.innerHTML = '';
+        platforms.forEach(function(platform) {
+          var li = document.createElement('li');
+          li.innerHTML = '<span class="source-tag">' + escapeHtml(platform.id) + '</span>' +
+            escapeHtml(platform.name) +
+            (platform.note ? ' <span style="color: var(--muted); font-size: 12px;">— ' + escapeHtml(platform.note) + '</span>' : '');
+          platformList.appendChild(li);
+        });
+      }
+
+      // 模块列表区块
+      var modulesList = document.getElementById('module-list');
       if (modulesList) {
         modulesList.innerHTML = '';
         modules.forEach(function(module) {
           var li = document.createElement('li');
-          li.innerHTML = '<span class="source-tag">' + module + '</span>' + module.charAt(0).toUpperCase() + module.slice(1) + ' 音源服务';
+          li.innerHTML = '<span class="source-tag">' + escapeHtml(module) + '</span>' + escapeHtml(moduleLabel(module));
           modulesList.appendChild(li);
         });
       }
 
-      // 更新API示例链接
+      // API 示例链接指向第一个平台
       var apiExampleLink = document.getElementById('api-example-link');
-      if (apiExampleLink && modules.length > 0) {
-        var firstModule = modules[0];
-        apiExampleLink.href = '/match?id=2756058128&source=' + firstModule;
-        apiExampleLink.textContent = 'GET /match?source=' + firstModule + ' - 指定 ' + firstModule.charAt(0).toUpperCase() + firstModule.slice(1) + ' 音源';
+      if (apiExampleLink && platforms.length > 0) {
+        var first = platforms[0];
+        apiExampleLink.href = '/match?id=2756058128&source=unm&platform=' + first.id;
+        apiExampleLink.textContent = 'GET /match?source=unm&platform=' + first.id + ' - 指定平台（' + first.name + '）';
       }
     }
 
     function testMatch() {
       var songId = document.getElementById('song-id').value.trim();
-      var source = document.getElementById('source-select').value;
+      var picked = document.getElementById('source-select').value;
       var resultDiv = document.getElementById('test-result');
 
       if (!songId) {
@@ -210,8 +273,11 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
       resultDiv.style.display = 'block';
 
       var url = '/match?id=' + encodeURIComponent(songId);
-      if (source) {
-        url += '&source=' + encodeURIComponent(source);
+      if (picked.indexOf('platform:') === 0) {
+        // 指定平台 → 只走 unm 的该平台
+        url += '&source=unm&platform=' + encodeURIComponent(picked.slice('platform:'.length));
+      } else if (picked.indexOf('module:') === 0) {
+        url += '&source=' + encodeURIComponent(picked.slice('module:'.length));
       }
 
       fetch(url)
@@ -219,10 +285,15 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
         .then(function(data) {
           if (data.code === 200 && data.data && data.data.url) {
             var audioUrl = data.data.url;
-            var sourceName = data.data.source || '自动选择';
+            var sourceLabel = data.data.source
+              ? moduleLabel(data.data.source) + '（' + data.data.source + '）'
+              : '自动选择';
+            var platformSuffix = (data.data.platform && data.data.platform.length > 0)
+              ? ' · 平台: ' + data.data.platform.join(', ')
+              : '';
             resultDiv.innerHTML = 
               '<div class="url">🎵 ' + audioUrl + '</div>' +
-              '<div class="source">音源: ' + sourceName + '</div>' +
+              '<div class="source">音源: ' + escapeHtml(sourceLabel) + escapeHtml(platformSuffix) + '</div>' +
               '<audio controls autoplay>' +
                 '<source src="' + audioUrl + '" type="audio/mpeg">' +
                 '<source src="' + audioUrl + '" type="audio/flac">' +

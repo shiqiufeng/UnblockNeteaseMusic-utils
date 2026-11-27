@@ -9,7 +9,7 @@ require('dotenv').config();
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const { matchID } = require('./src/match');
+const { matchID, getAvailableModules, getMusicPlatforms } = require('./src/match');
 const logger = require('./src/logger');
 
 // 读取package.json获取版本号
@@ -27,23 +27,21 @@ app.use(express.static('public'));
 // 内部API路由
 app.get('/inner/modules', (req, res) => {
   try {
-    const modulesPath = path.join(__dirname, 'modules');
-    const files = fs.readdirSync(modulesPath);
-    const modules = files
-      .filter(file => file.endsWith('.js'))
-      .map(file => file.replace('.js', ''));
-    
     res.json({
       code: 200,
       data: {
-        modules: modules
+        // 按优先级排序（unm 在前），与自动模式的尝试顺序一致
+        modules: getAvailableModules(),
+        // unm 内部可选的平台：前端「在线测试」用它渲染 QQ/酷狗/酷我等选项
+        platforms: getMusicPlatforms()
       }
     });
   } catch (error) {
     res.json({
       code: 500,
       data: {
-        modules: []
+        modules: [],
+        platforms: []
       },
       message: error.message
     });
@@ -62,6 +60,8 @@ app.get('/inner/version', (req, res) => {
 app.get('/match', async (req, res) => {
   const id = req.query.id;
   const source = req.query.source;
+  // 仅 unm 支持：?platform=qq 或 ?platform=qq,kugou
+  const platform = req.query.platform;
 
   if (!id) {
     return res.json({
@@ -72,7 +72,7 @@ app.get('/match', async (req, res) => {
   }
 
   try {
-    const result = await matchID(id, source);
+    const result = await matchID(id, source, platform);
     res.json(result);
   } catch (error) {
     res.json({
@@ -86,6 +86,7 @@ app.get('/match', async (req, res) => {
 app.post('/match', async (req, res) => {
   const id = req.body.id || req.query.id;
   const source = req.body.source || req.query.source;
+  const platform = req.body.platform || req.query.platform;
 
   if (!id) {
     return res.json({
@@ -96,7 +97,7 @@ app.post('/match', async (req, res) => {
   }
 
   try {
-    const result = await matchID(id, source);
+    const result = await matchID(id, source, platform);
     res.json(result);
   } catch (error) {
     res.json({

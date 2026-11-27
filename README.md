@@ -79,6 +79,10 @@ vercel deploy
 ```bash
 curl "http://localhost:3000/match?id=123456"
 curl "http://localhost:3000/match?id=123456&source=unm"
+# 指定底层平台（只走 unm 的该平台）
+curl "http://localhost:3000/match?id=123456&source=unm&platform=kuwo"
+curl "http://localhost:3000/match?id=123456&platform=qq"        # 等价于 source=unm&platform=qq
+curl "http://localhost:3000/match?id=123456&platform=qq,kuwo"   # 多平台，先成功者胜
 ```
 
 #### POST /match
@@ -86,7 +90,7 @@ curl "http://localhost:3000/match?id=123456&source=unm"
 ```bash
 curl -X POST http://localhost:3000/match \
   -H "Content-Type: application/json" \
-  -d '{"id": "123456", "source": "unm"}'
+  -d '{"id": "123456", "source": "unm", "platform": "kuwo"}'
 ```
 
 **请求参数：**
@@ -95,14 +99,34 @@ curl -X POST http://localhost:3000/match \
 |------|------|------|------|
 | `id` | string | ✅ | 网易云音乐歌曲 ID |
 | `source` | string | ❌ | 指定音源模块（不指定则自动选择） |
+| `platform` | string | ❌ | 指定底层平台，见下表；支持逗号分隔多选。`source` 缺省时等价于 `source=unm`，且只对 `unm` 生效（其他模块返回 400） |
+
+**可用平台（`platform`）**
+
+平台取自 `@unblockneteasemusic/server` 的 providers，`GET /inner/modules` 会连同 `note` 一起下发。
+
+| platform | 平台 | 实测状态 |
+|----------|------|----------|
+| `bodian` | 网易云（bodian） | ✅ 默认首选，出链稳定（~700ms） |
+| `kuwo` | 酷我音乐 | ✅ 出链稳定（~800ms），VIP 曲覆盖好 |
+| `qq` | QQ 音乐 | ⚠️ 需配置 `QQ_COOKIE`，否则取不到直链 |
+| `kugou` | 酷狗音乐 | ⚠️ 上游 `trackercdn` 接口普遍返回 `30020` |
+| `migu` | 咪咕音乐 | ⚠️ 部分曲目可用 |
+| `pyncmd` | 第三方网易云代理 | ⚠️ 时好时坏 |
+| `joox` / `bilibili` / `bilivideo` / `youtube` / `youtubedl` / `ytdlp` | 其他曲库 | ⚠️ 依赖外网或本机可执行文件 |
+
+> 平台可用性取决于上游接口，会随时间变化；失败时接口返回的 `message` 会写明原因和可替代平台。
 
 **响应示例：**
 
 ```json
 {
   "code": 200,
+  "message": "success",
   "data": {
-    "url": "https://example.com/music.mp3"
+    "url": "https://example.com/music.mp3",
+    "source": "unm",
+    "platform": ["kuwo"]
   }
 }
 ```
@@ -121,10 +145,17 @@ GET /inner/modules
 {
   "code": 200,
   "data": {
-    "modules": ["baka", "gdmusic", "msls", "qijieya", "unm"]
+    "modules": ["unm", "gdmusic", "byfuns", "ddyr", "msls", "oi", "qijieya"],
+    "platforms": [
+      { "id": "bodian", "name": "网易云（bodian）", "note": "默认首选，出链最稳" },
+      { "id": "kuwo", "name": "酷我音乐", "note": "出链稳定，VIP 曲覆盖好" },
+      { "id": "qq", "name": "QQ 音乐", "note": "部分曲目需上游登录态，可能为空" }
+    ]
   }
 }
 ```
+
+`modules` 已按尝试优先级排序（`unm` 在最前）；`platforms` 是 `unm` 可指定的底层平台，供前端渲染选择框。
 
 #### 获取版本信息
 
@@ -166,6 +197,7 @@ console.log(result);
 |------|--------|------|
 | `PORT` | 3000 | 服务监听端口 |
 | `NODE_ENV` | - | 运行环境（production/development） |
+| `QQ_COOKIE` | - | 可选。QQ 音乐网页版 Cookie（需含 `uin`、`qqmusic_key`、`qqrefresh_token`）。不配置时 `platform=qq` 仍会尝试，但通常取不到直链 |
 | `UNBLOCK_MODULE_TIMEOUT_MS` | 5000 | 单个音源模块的超时（毫秒，范围 100~30000，可用 `.env` 覆盖）。所有模块**同时**发起请求（最多并发 7 个），命中即取消其余请求；最坏延迟 ≈ 该超时预算（高优先级源挂起时会占满预算），而不是各模块耗时之和 |
 
 ### 命令行选项

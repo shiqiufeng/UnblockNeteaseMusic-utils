@@ -375,3 +375,76 @@ test('keeps the public matchID contract', { timeout: 5000 }, async () => {
     data: null,
   })
 })
+
+// ---------------------------------------------------------------------------
+// platform (unm only)
+// ---------------------------------------------------------------------------
+
+test('platform narrows the lookup to unm and is forwarded to the SDK', { timeout: 5000 }, async () => {
+  const seen = []
+  reset(
+    () => Promise.resolve(successResponse('https://stub.example/song.mp3')),
+    (id, sources) => {
+      seen.push(sources)
+      return Promise.resolve(sdkHit('https://unm.example/song.mp3'))
+    },
+  )
+
+  const result = await matchID('1', null, 'qq')
+
+  assert.strictEqual(result.code, 200)
+  assert.strictEqual(result.data.source, 'unm')
+  assert.deepStrictEqual(result.data.platform, ['qq'])
+  assert.deepStrictEqual(seen[0], ['qq'])
+  // the other (axios) modules must not be started at all
+  assert.strictEqual(records.length, 0)
+})
+
+test('normalizes comma separated platforms (trim / lowercase / dedupe)', { timeout: 5000 }, async () => {
+  const seen = []
+  reset(
+    () => hang(),
+    (id, sources) => {
+      seen.push(sources)
+      return Promise.resolve(sdkHit('https://unm.example/song.mp3'))
+    },
+  )
+
+  const result = await matchID('1', null, 'QQ, kuwo,qq')
+
+  assert.strictEqual(result.code, 200)
+  assert.deepStrictEqual(result.data.platform, ['qq', 'kuwo'])
+  assert.deepStrictEqual(seen[0], ['qq', 'kuwo'])
+})
+
+test('rejects an unknown platform', { timeout: 5000 }, async () => {
+  reset()
+  const result = await matchID('1', null, 'netEase')
+
+  assert.strictEqual(result.code, 400)
+  assert.match(result.message, /Unknown platform: netease/)
+  assert.strictEqual(result.data, null)
+})
+
+test('rejects platform combined with a non-unm source', { timeout: 5000 }, async () => {
+  reset()
+  const result = await matchID('1', 'byfuns', 'qq')
+
+  assert.strictEqual(result.code, 400)
+  assert.match(result.message, /platform only applies to the unm module/)
+  assert.strictEqual(result.data, null)
+})
+
+test('explains why a platform produced nothing', { timeout: 5000 }, async () => {
+  reset(hang, async () => null)
+  const previous = process.env.QQ_COOKIE
+  delete process.env.QQ_COOKIE
+  delete process.env.NEW_QQ_COOKIE
+  try {
+    const result = await matchID('1', null, 'qq')
+    assert.strictEqual(result.code, 500)
+    assert.match(result.message, /QQ_COOKIE/)
+  } finally {
+    if (previous !== undefined) process.env.QQ_COOKIE = previous
+  }
+})
