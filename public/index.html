@@ -45,10 +45,23 @@
     .test-form button:hover { background: var(--accent-hover); }
     .test-result { margin-top: 12px; padding: 12px; background: #f5f5f5; border-radius: 6px; font-size: 13px; }
     .test-result .url { word-break: break-all; color: var(--accent); margin-bottom: 8px; }
+    .test-result .song-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
     .test-result .source { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
     .test-result audio { width: 100%; margin-top: 8px; }
     .test-result .copy-btn { display: inline-block; padding: 4px 12px; background: var(--fg); color: white; border: none; border-radius: 4px; font-size: 12px; cursor: pointer; transition: background 0.2s ease; margin-top: 8px; }
     .test-result .copy-btn:hover { background: var(--accent); }
+    .sr-box { margin-top: 12px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .sr-hint { padding: 12px; color: var(--muted); font-size: 13px; }
+    .sr-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-top: 1px solid #eee; }
+    .sr-item:first-child { border-top: none; }
+    .sr-item:hover { background: #fafafa; }
+    .sr-cover { width: 38px; height: 38px; border-radius: 4px; object-fit: cover; background: #eee; flex: none; }
+    .sr-meta { flex: 1; min-width: 0; }
+    .sr-name { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sr-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sr-play { flex: none; padding: 4px 14px; font-size: 12px; background: var(--accent); color: #fff; border: none; border-radius: 4px; cursor: pointer; }
+    .sr-play:hover { background: var(--accent-hover); }
+    .sr-play[disabled] { background: #bbb; cursor: default; }
   </style>
 </head>
 <body>
@@ -68,14 +81,15 @@
 
     <section class="block">
       <h2>在线测试</h2>
-      <p>输入网易云音乐歌曲 ID 进行测试（音源可选具体平台，如 QQ 音乐、酷狗、酷我）：</p>
+      <p>输入歌曲 ID 或歌名进行测试（音源可选具体平台，如 QQ 音乐、酷狗、酷我）：</p>
       <div class="test-form">
-        <input type="text" id="song-id" placeholder="歌曲 ID，如：2756058128" />
+        <input type="text" id="song-id" placeholder="歌曲 ID 或歌名，如：186016 / 晴天" />
         <select id="source-select">
           <option value="">自动选择音源（全部并发）</option>
         </select>
-        <button onclick="testMatch()">测试</button>
+        <button onclick="submitTest()">测试</button>
       </div>
+      <div id="search-results" class="sr-box" style="display: none;"></div>
       <div id="test-result" class="test-result" style="display: none;"></div>
     </section>
 
@@ -83,6 +97,7 @@
       <h2>API 接口</h2>
       <ul class="links">
         <li><a href="/match?id=2756058128" target="_blank">GET /match - 获取音乐链接（自动音源）</a></li>
+        <li><a href="/search?keyword=%E6%99%B4%E5%A4%A9&limit=10" target="_blank">GET /search?keyword=晴天 - 按歌名搜索（返回歌曲 ID，供 /match 使用）</a></li>
         <li><a id="api-example-link" href="/match?id=2756058128&source=unm&platform=qq" target="_blank">GET /match?source=unm&platform=qq - 指定平台（QQ 音乐）</a></li>
         <li><a href="/match?id=2756058128&source=unm&platform=kuwo" target="_blank">GET /match?source=unm&platform=kuwo - 指定平台（酷我）</a></li>
         <li><a href="/match?id=2756058128&source=unm&platform=kugou" target="_blank">GET /match?source=unm&platform=kugou - 指定平台（酷狗）</a></li>
@@ -258,16 +273,103 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
       }
     }
 
-    function testMatch() {
-      var songId = document.getElementById('song-id').value.trim();
-      var picked = document.getElementById('source-select').value;
+    function submitTest() {
+      var raw = document.getElementById('song-id').value.trim();
       var resultDiv = document.getElementById('test-result');
 
-      if (!songId) {
-        resultDiv.innerHTML = '<span style="color: var(--accent);">请输入歌曲 ID</span>';
+      if (!raw) {
+        resultDiv.innerHTML = '<span style="color: var(--accent);">请输入歌曲 ID 或歌名</span>';
         resultDiv.style.display = 'block';
         return;
       }
+
+      // 纯数字按歌曲 ID 直接匹配；其余当歌名/歌手关键词去搜索
+      if (/^\d+$/.test(raw)) {
+        hideSearchResults();
+        runMatch(raw);
+      } else {
+        searchByKeyword(raw);
+      }
+    }
+
+    function hideSearchResults() {
+      var box = document.getElementById('search-results');
+      if (box) {
+        box.style.display = 'none';
+        box.innerHTML = '';
+      }
+    }
+
+    function searchByKeyword(keyword) {
+      var box = document.getElementById('search-results');
+      var resultDiv = document.getElementById('test-result');
+      resultDiv.style.display = 'none';
+      box.style.display = 'block';
+      box.innerHTML = '<div class="sr-hint">正在搜索「' + escapeHtml(keyword) + '」…</div>';
+
+      fetch('/search?keyword=' + encodeURIComponent(keyword) + '&limit=10')
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+          if (data.code !== 200 || !data.data || !data.data.songs || data.data.songs.length === 0) {
+            box.innerHTML = '<div class="sr-hint">没搜到「' + escapeHtml(keyword) + '」，换个关键词或直接填歌曲 ID</div>';
+            return;
+          }
+          renderSongs(data.data.songs, box);
+
+          var hint = document.createElement('div');
+          hint.className = 'sr-hint';
+          hint.style.borderTop = '1px solid #eee';
+          hint.textContent = '按相关度排序；周杰伦等版权受限歌手的原版可能不在结果里，可直接填歌曲 ID。';
+          box.appendChild(hint);
+        })
+        .catch(function(err) {
+          box.innerHTML = '<div class="sr-hint" style="color: var(--accent);">搜索失败: ' + escapeHtml(err.message) + '</div>';
+        });
+    }
+
+    function renderSongs(songs, box) {
+      box.innerHTML = '';
+      songs.forEach(function(song) {
+        var row = document.createElement('div');
+        row.className = 'sr-item';
+
+        var cover = document.createElement('img');
+        cover.className = 'sr-cover';
+        cover.alt = '';
+        if (song.cover) {
+          cover.src = song.cover;
+        }
+        row.appendChild(cover);
+
+        var meta = document.createElement('div');
+        meta.className = 'sr-meta';
+        var name = document.createElement('div');
+        name.className = 'sr-name';
+        name.textContent = song.name;
+        var sub = document.createElement('div');
+        sub.className = 'sr-sub';
+        sub.textContent = [song.artists, song.album, song.id].filter(Boolean).join(' · ');
+        meta.appendChild(name);
+        meta.appendChild(sub);
+        row.appendChild(meta);
+
+        var btn = document.createElement('button');
+        btn.className = 'sr-play';
+        btn.textContent = '试听';
+        btn.onclick = function() {
+          document.getElementById('song-id').value = song.id;
+          hideSearchResults();
+          runMatch(song.id, song);
+        };
+        row.appendChild(btn);
+
+        box.appendChild(row);
+      });
+    }
+
+    function runMatch(songId, song) {
+      var picked = document.getElementById('source-select').value;
+      var resultDiv = document.getElementById('test-result');
 
       resultDiv.innerHTML = '<span style="color: var(--muted);">正在匹配...</span>';
       resultDiv.style.display = 'block';
@@ -291,7 +393,12 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
             var platformSuffix = (data.data.platform && data.data.platform.length > 0)
               ? ' · 平台: ' + data.data.platform.join(', ')
               : '';
+            var titleLine = song
+              ? '<div class="song-title">' + escapeHtml(song.name) +
+                (song.artists ? ' — ' + escapeHtml(song.artists) : '') + '</div>'
+              : '';
             resultDiv.innerHTML = 
+              titleLine +
               '<div class="url">🎵 ' + audioUrl + '</div>' +
               '<div class="source">音源: ' + escapeHtml(sourceLabel) + escapeHtml(platformSuffix) + '</div>' +
               '<audio controls autoplay>' +

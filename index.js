@@ -10,6 +10,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { matchID, getAvailableModules, getMusicPlatforms } = require('./src/match');
+const { searchSongs } = require('./src/search');
 const logger = require('./src/logger');
 
 // 读取package.json获取版本号
@@ -55,6 +56,37 @@ app.get('/inner/version', (req, res) => {
       version: packageJson.version
     }
   });
+});
+
+// 按歌名/歌手搜索，前端「在线测试」用它把关键词换成歌曲 ID
+app.get('/search', async (req, res) => {
+  const keyword = req.query.keyword || req.query.q || req.query.s;
+  if (!keyword || !String(keyword).trim()) {
+    return res.json({
+      code: 400,
+      message: 'Missing keyword parameter',
+      data: null
+    });
+  }
+
+  try {
+    const songs = await searchSongs(keyword, req.query.limit);
+    res.json({
+      code: 200,
+      message: 'success',
+      data: {
+        keyword: String(keyword),
+        total: songs.length,
+        songs
+      }
+    });
+  } catch (error) {
+    res.json({
+      code: 500,
+      message: error.message,
+      data: null
+    });
+  }
 });
 
 app.get('/match', async (req, res) => {

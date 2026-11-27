@@ -72,6 +72,49 @@ vercel deploy
 
 ## 📡 API 文档
 
+### 按歌名搜索
+
+```bash
+curl "http://localhost:3000/search?keyword=孤勇者&limit=10"
+```
+
+**请求参数：**
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `keyword` | string | ✅ | 歌名 / 歌手 / 「歌手 歌名」（也可用 `q` / `s`） |
+| `limit` | number | ❌ | 返回条数，默认 10，最大 30 |
+
+响应里的 `id` 可直接喂给 `/match`：
+
+```json
+{
+  "code": 200,
+  "message": "success",
+  "data": {
+    "keyword": "孤勇者",
+    "total": 3,
+    "songs": [
+      {
+        "id": "1901371647",
+        "name": "孤勇者",
+        "artists": "陈奕迅",
+        "album": "孤勇者",
+        "cover": "http://p1.music.126.net/xxx.jpg",
+        "duration": 249000,
+        "pop": 100
+      }
+    ]
+  }
+}
+```
+
+说明：
+
+- 数据源是网易云 `cloudsearch`，失败自动降级 `search/get/web`。
+- 结果在服务端做过一次重排：歌名完全匹配 > 前缀匹配 > 关键词命中艺人名（按「、」拆项精确比较，避免「周杰伦.」这类搬运号冒充），最后用热度兜底。
+- 周杰伦等版权受限歌手，网易云检索本身会把这些歌压下去，搜不到原版属数据源行为，可直接填歌曲 ID。
+
 ### 获取音乐链接
 
 #### GET /match
