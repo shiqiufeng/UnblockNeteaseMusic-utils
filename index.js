@@ -63,7 +63,7 @@ app.get('/inner/version', (req, res) => {
 });
 
 // 按歌名/歌手搜索，前端「在线测试」用它把关键词换成可播放的歌曲
-// 默认走多源（网易 + 酷我）：网易没版权的歌只能从酷我搜到。
+// 默认走多源（网易 + QQ 音乐）：网易没版权的歌（周杰伦等）从 QQ 补上。
 app.get('/search', async (req, res) => {
   const keyword = req.query.keyword || req.query.q || req.query.s;
   if (!keyword || !String(keyword).trim()) {
@@ -74,7 +74,7 @@ app.get('/search', async (req, res) => {
     });
   }
 
-  // ?sources=netease / ?sources=netease,kuwo / ?source=kuwo，默认全部
+  // ?sources=netease / ?sources=qq / ?sources=netease,qq，默认两个都查
   const rawSources = req.query.sources || req.query.source;
   const sources = String(rawSources || '')
     .split(',')
@@ -108,11 +108,11 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 非网易源换直链：酷我 rid -> mp3 直链。
-// 网易没版权的歌在 /search 里标记 source=kuwo，前端点试听打这个接口。
+// 非网易源换直链：QQ songmid -> 直链。
+// 网易没版权的歌在 /search 里标记 source=qq，前端点试听打这个接口。
 app.get('/resolve', async (req, res) => {
   const source = req.query.source;
-  const id = req.query.id || req.query.rid;
+  const id = req.query.id || req.query.mid || req.query.rid;
 
   if (!source) {
     return res.json({ code: 400, message: 'Missing source parameter', data: null });
@@ -122,7 +122,8 @@ app.get('/resolve', async (req, res) => {
   }
 
   try {
-    const result = await resolveBySource(source, id);
+    // mediaId：QQ 拼 vkey 文件名要用 media_mid，和 songmid 可能不同
+    const result = await resolveBySource(source, id, { mediaId: req.query.mediaId });
     if (!result.ok) {
       return res.json({ code: 500, message: result.message, data: null });
     }
@@ -133,7 +134,6 @@ app.get('/resolve', async (req, res) => {
         url: result.url,
         source: result.source,
         platform: result.source,
-        // full = 完整音频；preview = 只有试听片段（酷我对海外 IP 会降级）
         quality: result.quality,
         bitrate: result.bitrate,
         format: result.format

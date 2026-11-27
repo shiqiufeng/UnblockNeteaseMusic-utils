@@ -7,11 +7,18 @@
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 30;
 
-// 搜索源：网易云（有版权区）+ 酷我（补网易搜不到的版权歌）。
-// 顺序即合并去重时的优先级：同曲优先保留靠前的源。
-const SEARCH_SOURCES = ['netease', 'kuwo'];
+// 搜索源：网易云 + QQ 音乐。
+//
+// 为什么需要两个源：网易对一部分歌手（周杰伦等）没有版权，这些歌在网易
+// 的检索结果里被降权甚至不返回，但 QQ 音乐曲库是全的。搜索只查网易就会出现
+// 「音源模块明明能放，但搜不到」。顺序即合并去重时的优先级。
+const SEARCH_SOURCES = ['netease', 'qq'];
 
-const KUWO_COVER_BASE = 'https://img2.kuwo.cn/star/albumcover/';
+// 各源给前端看的标签
+const SOURCE_LABELS = {
+  netease: '网易',
+  qq: 'QQ',
+};
 
 /**
  * 归一化 limit，非法值回落默认，上限 30（再多前端也放不下）。
@@ -24,6 +31,21 @@ function normalizeLimit(limit) {
     return DEFAULT_LIMIT;
   }
   return Math.min(Math.floor(value), MAX_LIMIT);
+}
+
+/**
+ * 归一化搜索源列表，过滤掉不认识的名字。
+ * @param {unknown} raw 'qq' / 'netease,qq' / ['qq']
+ * @returns {string[]} 空数组表示用默认全部
+ */
+function normalizeSources(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : String(raw || '')
+        .split(',');
+  return list
+    .map((item) => String(item || '').trim().toLowerCase())
+    .filter((item) => SEARCH_SOURCES.includes(item));
 }
 
 function pickArtists(song) {
@@ -67,151 +89,58 @@ function parseSearchPayload(payload) {
     .filter((song) => song.id && song.name);
 }
 
-/** 反转义酷我返回的 HTML 实体与 JS 字符串转义。 */
-function decodeKuwoValue(raw) {
-  if (!raw) {
-    return '';
-  }
-  return String(raw)
-    // 酷我会把 & 写成 JS 转义 \u0026（艺人合作名单里很常见），
-    // 接口在不同编码下会给出单反斜杠或双反斜杠两种形态，都要处理。
-    .replace(/\\\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/\\'/g, "'")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, '\\')
-    .replace(/\\&/g, '&') // 少数行把 & 写成转义形式 \+&，去掉反斜杠
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
-    .replace(/\s*&\s*/g, '、')
-    .trim();
-}
-
 /**
- * 从酷我 `abslist:[{...},{...}]` 这段 JS 字面量里切出每个对象的原文。
+ * 把 QQ 音乐 client_search_cp 的响应转成与网易一致的歌曲结构。
  *
- * 不能简单用 indexOf(']')：字段值里会出现 `]`（例如 MINFO / N_MINFO），
- * 也不能用 JSON.parse：键是单引号包裹的 JS 对象字面量，不是合法 JSON。
- * 这里按引号状态 + 括号深度自行扫描。
+ * QQ 的 id 体系是 songmid（字符串，如 `0039MnYb0qxYhV`），不是数字；
+ * 前端据 source 决定走 /resolve（QQ 直链）而不是 /match（网易 ID）。
  *
- * @param {string} text 接口原始文本
- * @returns {string[]} 每个 `{...}` 的原文
- */
-function splitJsObjects(text) {
-  const source = String(text || '');
-  const arrayStart = source.indexOf('abslist');
-  if (arrayStart < 0) {
-    return [];
-  }
-  const bracket = source.indexOf('[', arrayStart);
-  if (bracket < 0) {
-    return [];
-  }
-
-  const objects = [];
-  let depth = 0;
-  let objectStart = -1;
-  let inString = false;
-
-  for (let i = bracket; i < source.length; i += 1) {
-    const char = source[i];
-
-    if (inString) {
-      if (char === '\\') {
-        i += 1; // 跳过被转义的字符
-      } else if (char === "'") {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (char === "'") {
-      inString = true;
-    } else if (char === '{') {
-      if (depth === 0) {
-        objectStart = i;
-      }
-      depth += 1;
-    } else if (char === '}') {
-      depth -= 1;
-      if (depth === 0 && objectStart >= 0) {
-        objects.push(source.slice(objectStart, i + 1));
-        objectStart = -1;
-      }
-      if (depth < 0) {
-        break;
-      }
-    } else if (char === ']' && depth === 0) {
-      break;
-    }
-  }
-
-  return objects;
-}
-
-/**
- * 解析单个酷我对象字面量，取出字符串/数字键值。
- * @param {string} fragment 形如 `{'NAME':'晴天','DURATION':'269'}`
- * @returns {Record<string,string>}
- */
-function parseJsObject(fragment) {
-  const result = {};
-  const pair = /'([A-Za-z0-9_]+)'\s*:\s*(?:'((?:[^'\\]|\\.)*)'|([^,}]+))/g;
-  let match = pair.exec(fragment);
-  while (match) {
-    const key = match[1];
-    const value = match[2] !== undefined ? decodeKuwoValue(match[2]) : String(match[3] || '').trim();
-    result[key] = value;
-    match = pair.exec(fragment);
-  }
-  return result;
-}
-
-/**
- * 把酷我搜索结果转成与网易一致的歌曲结构。
+ * 注意：`songmid` 用来定位歌曲，`strMediaMid`/`media_mid` 用来拼文件名，
+ * 两者不一定相同（例如晴天 songmid=0039MnYb0qxYhV，media_mid=003Qui1q2u1Zho），
+ * 拼错文件名 vkey 接口会返回空 purl。
  *
- * 酷我是「另一条曲库」：周杰伦等网易无版权的歌在这里有完整曲库，
- * 但它给的是酷我 rid，拿不到网易 ID，所以 id 留空、sourceId 填 rid，
- * 前端据 source 决定走 /resolve（酷我直链）而不是 /match（网易 ID）。
+ * QQ 没有 pop 字段，用「搜索返回顺序」当热度：QQ 的搜索结果是按相关度
+ * 排的，第 1 条最可能是正版。不能拿「是否付费」来打分 —— 正版原曲基本
+ * 都是付费曲，那样会把翻唱顶到原版前面。
  *
- * @param {string} text 接口原始文本
+ * @param {any} payload 接口原始 JSON
  * @returns {Array<object>}
  */
-function parseKuwoPayload(text) {
-  return splitJsObjects(text)
-    .map(parseJsObject)
-    .map((raw) => {
-      const rid = String(raw.DC_TARGETID || raw.MUSICRID || '').replace(/^MUSIC_/, '');
-      const picPath =
-        raw.web_albumpic_short || raw.PICPATH || raw.web_albumpic || raw.MVPIC || '';
-      const cover = /^https?:\/\//i.test(picPath)
-        ? picPath
-        : picPath
-          ? KUWO_COVER_BASE + picPath.replace(/^\/+/, '')
-          : '';
-      const seconds = Number(raw.DURATION || 0);
+function parseQQSearchPayload(payload) {
+  const list =
+    (payload && payload.data && payload.data.song && payload.data.song.list) || [];
+  return list
+    .map((song, index) => {
+      const mid = String(song.songmid || song.mid || '');
+      const mediaMid = String(song.strMediaMid || song.media_mid || mid);
+      const albumMid = String(song.albummid || '');
+      const seconds = Number(song.interval || 0);
       return {
         id: '',
-        source: 'kuwo',
-        sourceId: rid,
-        name: decodeKuwoValue(raw.SONGNAME || raw.NAME),
-        artists: decodeKuwoValue(raw.ARTIST),
-        album: decodeKuwoValue(raw.ALBUM),
-        cover,
-        // 酷我 DURATION 是秒，统一成毫秒
-        duration: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0,
-        pop: Number(raw.SCORE100 || 0) || 0,
+        source: 'qq',
+        sourceId: mid,
+        mediaId: mediaMid,
+        name: String(song.songname || song.name || ''),
+        artists: (song.singer || [])
+          .map((singer) => singer && singer.name)
+          .filter(Boolean)
+          .join('、'),
+        album: String(song.albumname || ''),
+        // QQ 的封面按 albummid 拼，取 300x300
+        cover: albumMid
+          ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albumMid}.jpg`
+          : '',
+        // QQ interval 是秒，统一成毫秒
+        duration: seconds > 0 ? seconds * 1000 : 0,
+        // 用搜索位次代替热度：第 1 条 100 分，逐步衰减，最低 40
+        pop: Math.max(100 - index * 4, 40),
       };
     })
     .filter((song) => song.sourceId && song.name);
 }
 
 /**
- * 单曲相关度打分。网易/酷我共用同一套排序口径，
+ * 单曲相关度打分。网易/QQ 共用同一套排序口径，
  * 否则合并后两个源的结果无法比较。
  * @param {object} song
  * @param {string} keyword 已转小写
@@ -250,16 +179,29 @@ function scoreSong(song, keyword) {
     }
   }
 
-  // 酷我曲库里同一首歌会挂伴奏 / KTV / 铃声 / DJ 版等衍生条目，
+  // 曲库里同一首歌会挂伴奏 / KTV / 铃声 / DJ 版 / 变速版等衍生条目，
   // 用户要的是原版，除非关键词本身就带了这类词（那就说明用户要的就是它）。
+  //
+  // QQ 的 DJ 版特别多（晴天一首就有 7 个 DJ 版 + 改编版），且它们在搜索里
+  // 位次靠前、pop 分不低，所以这类要压得比伴奏更重。
   const DERIVATIVES = [
-    ['铃声', 40],
-    ['伴奏', 30],
-    ['ktv', 25],
-    ['纯音乐', 25],
-    ['instrumental', 25],
-    ['片段', 20],
-    ['dj版', 10],
+    ['铃声', 45],
+    ['伴奏', 35],
+    ['ktv', 30],
+    ['纯音乐', 30],
+    ['instrumental', 30],
+    ['片段', 25],
+    ['dj', 55],
+    ['remix', 50],
+    ['0.8x', 45],
+    ['0.9x', 45],
+    ['1.2x', 45],
+    ['慢摇', 45],
+    ['改编', 40],
+    ['翻唱', 25],
+    ['cover', 25],
+    ['钢琴版', 18],
+    ['吉他版', 18],
   ];
   const wantsDerivative = DERIVATIVES.some(([word]) => keyword.includes(word));
   if (!wantsDerivative) {
@@ -282,11 +224,10 @@ function scoreSong(song, keyword) {
  * 关键词里的每个词若出现在艺人名里，说明用户点名了歌手，优先；
  * 歌名完全相等/前缀匹配的优先；最后用热度兜底。
  *
- * 另外加一条「同歌名艺人频次」判据：搜「稻香」时网易第一条是艺人
- * 「Lie」的搬运版（歌名完全匹配、热度满分，纯分数打不过），而酷我那边
- * 周杰伦占了多条 —— 同一歌名下反复出现的艺人更可能是正主，给这些人
- * 加分就能把原版顶上来。频次全为 1 时（如「孤勇者」各家都只有一条）
- * 该判据不产生影响，顺序保持原样。
+ * 另外加一条「同歌名艺人频次」判据：搜「稻香」时网易第一条是艺名不同的
+ * 搬运版（歌名完全匹配、热度满分，纯分数打不过），而 QQ 那边周杰伦占多条
+ * —— 同一歌名下反复出现的艺人更可能是正主，给这些人加分就能把原版顶上来。
+ * 频次全为 1 时该判据不产生影响，顺序保持原样。
  *
  * 跨源排序只比分数、不比来源，来源只用于稳定次序（靠前的源先入列）。
  *
@@ -301,10 +242,18 @@ function rankSongs(songs, keyword) {
   }
 
   // 统计「归一化歌名 -> 艺人名 -> 出现次数」
+  //
+  // 归一化必须先剥掉版本后缀：「稻香 (Live)」「稻香 (Demo)」「稻香 (童声版)」
+  // 都属于同一首歌，只有归到一组，才看得出哪个艺人在这个歌名下反复出现。
+  // 否则每个艺人各占 1 条，频次判据完全失效。
   const nameArtistCount = new Map();
   const titleKey = (name) =>
     String(name || '')
       .toLowerCase()
+      // 去掉 (Live) / （伴奏） / [原唱: xxx] 这类括号补充
+      .replace(/[（(\[【][^）)\]】]*[）)\]】]/g, '')
+      // 去掉 "- xxx版" / "— 高桥优" 这类破折号后缀
+      .replace(/\s*[-—–]+\s*[^-—–]*$/, '')
       .replace(/[\s\-_/、,，.。!！?？'"“”‘’()（）[\]【】《》〈〉]/g, '');
   const firstArtist = (artists) =>
     String(artists || '')
@@ -365,8 +314,8 @@ function dedupeKey(song) {
 /**
  * 合并多源结果并去重。
  *
- * 同一首歌在网易和酷我都出现时只保留一条，优先保留网易（有 ID 就能走
- * unm 的全平台音源），并把酷我挂到 altSources 里，前端可以提示「酷我也有」。
+ * 同一首歌在网易和 QQ 都出现时只保留一条，优先保留网易（有 ID 就能走
+ * unm 的全平台音源），并把另一条挂到 altSources 里。
  *
  * @param {Array<Array<object>>} groups 每个源一组结果，靠前的源优先
  * @returns {Array<object>}
@@ -386,9 +335,10 @@ function mergeSongs(groups) {
       }
       if (existing.source !== song.source && !existing.altSources.includes(song.source)) {
         existing.altSources.push(song.source);
-        // 网易那条拿不到直链时，把酷我的 rid 一并带上，前端可回退
-        if (existing.source !== 'kuwo' && !existing.altId) {
+        // 主条目播不了时，把另一源的 id 一并带上，前端可回退
+        if (!existing.altId) {
           existing.altId = song.sourceId;
+          existing.altMediaId = song.mediaId || null;
         }
       }
     }
@@ -399,11 +349,9 @@ function mergeSongs(groups) {
 
 module.exports = {
   normalizeLimit,
+  normalizeSources,
   parseSearchPayload,
-  decodeKuwoValue,
-  splitJsObjects,
-  parseJsObject,
-  parseKuwoPayload,
+  parseQQSearchPayload,
   scoreSong,
   rankSongs,
   dedupeKey,
@@ -411,5 +359,5 @@ module.exports = {
   DEFAULT_LIMIT,
   MAX_LIMIT,
   SEARCH_SOURCES,
-  KUWO_COVER_BASE,
+  SOURCE_LABELS,
 };

@@ -12,8 +12,8 @@ const assert = require('node:assert')
 
 const {
   parseSearchPayload,
-  parseKuwoPayload,
-  splitJsObjects,
+  parseQQSearchPayload,
+  normalizeSources,
   scoreSong,
   rankSongs,
   mergeSongs,
@@ -21,6 +21,7 @@ const {
   normalizeLimit,
   DEFAULT_LIMIT,
   MAX_LIMIT,
+  SEARCH_SOURCES,
 } = require('../src/search-parse')
 
 // A trimmed copy of a real cloudsearch/pc response.
@@ -64,6 +65,38 @@ const legacyPayload = {
   },
 }
 
+// 真实 client_search_cp 响应的裁剪版（晴天 0039MnYb0qxYhV）。
+const qqPayload = {
+  code: 0,
+  data: {
+    song: {
+      list: [
+        {
+          songmid: '0039MnYb0qxYhV',
+          media_mid: '003Qui1q2u1Zho',
+          strMediaMid: '003Qui1q2u1Zho',
+          songname: '晴天',
+          singer: [{ mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+          albumname: '叶惠美',
+          albummid: '000MkMni19ClKG',
+          interval: 269,
+          pay: { payplay: 1 },
+        },
+        {
+          songmid: '004Fs2FP1EvZYc',
+          songname: '晴天 (Live)',
+          singer: [{ name: '周杰伦' }],
+          albumname: '周杰伦地表最强世界巡回演唱会',
+          albummid: '',
+          interval: 249,
+          pay: { payplay: 0 },
+        },
+        { songname: 'no mid, dropped' },
+      ],
+    },
+  },
+}
+
 test('parseSearchPayload maps the cloudsearch shape', () => {
   const songs = parseSearchPayload(cloudsearchPayload)
 
@@ -99,6 +132,61 @@ test('parseSearchPayload tolerates junk input', () => {
   assert.deepStrictEqual(parseSearchPayload({ result: null }), [])
 })
 
+// ---------------------------------------------------------------------------
+// QQ 音乐（第二个搜索源）：网易没有版权的歌从这里补
+// ---------------------------------------------------------------------------
+
+test('parseQQSearchPayload maps a qq row to the shared song shape', () => {
+  const songs = parseQQSearchPayload(qqPayload)
+
+  assert.strictEqual(songs.length, 2, 'the entry without a songmid is dropped')
+  assert.deepStrictEqual(songs[0], {
+    id: '',
+    source: 'qq',
+    sourceId: '0039MnYb0qxYhV',
+    mediaId: '003Qui1q2u1Zho',
+    name: '晴天',
+    artists: '周杰伦',
+    album: '叶惠美',
+    cover: 'https://y.gtimg.cn/music/photo_new/T002R300x300M000000MkMni19ClKG.jpg',
+    duration: 269000, // 秒 -> 毫秒
+    pop: 100, // 搜索位次第 1 条 -> 100 分（QQ 没有 pop 字段）
+  })
+})
+
+test('parseQQSearchPayload uses search position as popularity', () => {
+  const songs = parseQQSearchPayload(qqPayload)
+
+  // QQ 按相关度返回，第 1 条最可能是正版。不能按「是否付费」打分：
+  // 正版原曲基本都是付费曲，那样会把翻唱顶到原版前面。
+  assert.ok(songs[0].pop > songs[1].pop, 'earlier rows score higher')
+  assert.strictEqual(songs[1].pop, 96, 'each position decays by 4, floor 40')
+})
+
+test('parseQQSearchPayload keeps mediaId separate from songmid', () => {
+  const [song] = parseQQSearchPayload(qqPayload)
+
+  // 拼 vkey 文件名要用 media_mid，和 songmid 不同（拼错会拿到空 purl）
+  assert.notStrictEqual(song.mediaId, song.sourceId)
+  assert.strictEqual(song.mediaId, '003Qui1q2u1Zho')
+})
+
+test('parseQQSearchPayload falls back to songmid when media_mid is missing', () => {
+  const songs = parseQQSearchPayload(qqPayload)
+  assert.strictEqual(songs[1].mediaId, '004Fs2FP1EvZYc')
+  assert.strictEqual(songs[1].cover, '', 'no albummid means no cover')
+})
+
+test('parseQQSearchPayload tolerates junk input', () => {
+  assert.deepStrictEqual(parseQQSearchPayload(null), [])
+  assert.deepStrictEqual(parseQQSearchPayload({}), [])
+  assert.deepStrictEqual(parseQQSearchPayload({ data: { song: null } }), [])
+})
+
+// ---------------------------------------------------------------------------
+// 排序 / 合并 / limit
+// ---------------------------------------------------------------------------
+
 test('rankSongs lifts an exact name match above earlier covers', () => {
   const songs = parseSearchPayload(cloudsearchPayload)
   const ranked = rankSongs(songs, '晴天')
@@ -129,72 +217,37 @@ test('rankSongs returns the input untouched for an empty keyword', () => {
   assert.strictEqual(rankSongs(songs, ''), songs)
 })
 
-test('normalizeLimit clamps to [1, MAX_LIMIT] and falls back to the default', () => {
-  assert.strictEqual(normalizeLimit(undefined), DEFAULT_LIMIT)
-  assert.strictEqual(normalizeLimit('abc'), DEFAULT_LIMIT)
-  assert.strictEqual(normalizeLimit(0), DEFAULT_LIMIT)
-  assert.strictEqual(normalizeLimit(-5), DEFAULT_LIMIT)
-  assert.strictEqual(normalizeLimit(5), 5)
-  assert.strictEqual(normalizeLimit('7'), 7)
-  assert.strictEqual(normalizeLimit(999), MAX_LIMIT)
-  assert.strictEqual(normalizeLimit(3.9), 3)
+test('rankSongs mixes sources on one scale and honours an artist token', () => {
+  const songs = [
+    { id: 'n1', source: 'netease', name: '晴天 (女声版)', artists: 'GYBeat', pop: 100 },
+    { id: '', source: 'qq', sourceId: 'q1', name: '晴天', artists: '周杰伦', pop: 100 },
+  ]
+
+  const ranked = rankSongs(songs, '周杰伦 晴天')
+  assert.strictEqual(ranked[0].sourceId, 'q1', 'the qq original outranks the netease cover')
 })
 
-// ---------------------------------------------------------------------------
-// 酷我（多源搜索）：网易没有版权的歌从这里补
-// ---------------------------------------------------------------------------
+test('rankSongs lifts the artist that owns most rows of the same title', () => {
+  // 真实案例：搜「稻香」，网易第一条是艺人「Lie」的搬运版（歌名精确匹配 +
+  // 热度满分），QQ 那边周杰伦占了好几条。频次判据要把周杰伦顶上来。
+  const songs = [
+    { id: 'n1', source: 'netease', name: '稻香', artists: 'Lie', pop: 100 },
+    { sourceId: 'q1', source: 'qq', name: '稻香', artists: '周杰伦', pop: 100 },
+    { sourceId: 'q2', source: 'qq', name: '稻香', artists: '周杰伦、林俊杰', pop: 80 },
+    { sourceId: 'q3', source: 'qq', name: '稻香', artists: '周杰伦、派伟俊', pop: 70 },
+  ]
 
-// 真实响应的裁剪版。注意：
-// - 键是单引号包裹的 JS 对象字面量，不是 JSON
-// - MINFO 的值里刻意带了一个 `]`，用来验证不能靠 indexOf(']') 截断
-// - ARTIST 里的 \u0026 是酷我自己的转义写法
-const kuwoPayloadText =
-  "{'HIT':'6642','abslist':[" +
-  "{'AARTIST':'Jay&nbsp;Chou','ALBUM':'叶惠美','DC_TARGETID':'228908'," +
-  "'DURATION':'269','NAME':'晴天','ARTIST':'周杰伦'," +
-  "'MINFO':'level:p,bitrate:128,format:mp3,size:4.12Mb]tail','SCORE100':'100'," +
-  "'web_albumpic_short':'120/s3s94/93/211513640.jpg'}," +
-  "{'DC_TARGETID':'380649563','NAME':'晴天','ARTIST':'周杰伦\\u0026林俊杰'," +
-  "'DURATION':'360','SCORE100':'80'}" +
-  "],'SHOW':'2'}"
-
-test('splitJsObjects counts brackets instead of trusting the first "]"', () => {
-  const objects = splitJsObjects(kuwoPayloadText)
-
-  assert.strictEqual(objects.length, 2, 'the "]" inside MINFO must not end the array')
-  assert.ok(objects[0].includes("'DC_TARGETID':'228908'"))
-  assert.ok(objects[1].includes("'DC_TARGETID':'380649563'"))
+  const ranked = rankSongs(songs, '稻香')
+  assert.strictEqual(ranked[0].artists, '周杰伦', 'the repeated artist wins')
 })
 
-test('parseKuwoPayload maps a kuwo row to the shared song shape', () => {
-  const songs = parseKuwoPayload(kuwoPayloadText)
-
-  assert.strictEqual(songs.length, 2)
-  assert.deepStrictEqual(songs[0], {
-    id: '',
-    source: 'kuwo',
-    sourceId: '228908',
-    name: '晴天',
-    artists: '周杰伦',
-    album: '叶惠美',
-    cover: 'https://img2.kuwo.cn/star/albumcover/120/s3s94/93/211513640.jpg',
-    duration: 269000, // 秒 -> 毫秒
-    pop: 100,
-  })
-})
-
-test('parseKuwoPayload decodes \\u0026 and &nbsp; entities', () => {
-  const songs = parseKuwoPayload(kuwoPayloadText)
-
-  assert.strictEqual(songs[1].artists, '周杰伦、林俊杰')
-  assert.strictEqual(songs[0].artists, '周杰伦')
-})
-
-test('parseKuwoPayload drops rows without an id or name', () => {
-  const junk = "{'abslist':[{'NAME':'no rid'},{'DC_TARGETID':'1'},{'DC_TARGETID':'2','NAME':'ok'}]}"
-  assert.deepStrictEqual(parseKuwoPayload(junk).map((s) => s.sourceId), ['2'])
-  assert.deepStrictEqual(parseKuwoPayload('not a payload'), [])
-  assert.deepStrictEqual(parseKuwoPayload(null), [])
+test('rankSongs leaves a single-artist-per-title result alone', () => {
+  // 频次全为 1 时不该扰动顺序（「孤勇者」这种各家只有一条的情况）
+  const songs = [
+    { id: 'a', source: 'netease', name: '孤勇者', artists: '陈奕迅', pop: 100 },
+    { id: 'b', source: 'netease', name: '孤勇者', artists: '哦漏', pop: 95 },
+  ]
+  assert.deepStrictEqual(rankSongs(songs, '孤勇者').map((s) => s.id), ['a', 'b'])
 })
 
 test('scoreSong pushes karaoke / ringtone edits below the original', () => {
@@ -210,21 +263,21 @@ test('scoreSong pushes karaoke / ringtone edits below the original', () => {
 
 test('mergeSongs keeps one row per song and records the other source', () => {
   const netease = [{ id: '186016', source: 'netease', sourceId: '186016', name: '晴天', artists: '周杰伦' }]
-  const kuwo = [{ id: '', source: 'kuwo', sourceId: '228908', name: '晴天', artists: '周杰伦' }]
+  const qq = [{ id: '', source: 'qq', sourceId: '0039MnYb0qxYhV', name: '晴天', artists: '周杰伦' }]
 
-  const merged = mergeSongs([netease, kuwo])
+  const merged = mergeSongs([netease, qq])
 
   assert.strictEqual(merged.length, 1, 'same title + artist collapses into one row')
   assert.strictEqual(merged[0].source, 'netease', 'netease wins because it has an id for /match')
-  assert.deepStrictEqual(merged[0].altSources, ['kuwo'])
-  assert.strictEqual(merged[0].altId, '228908', 'the kuwo rid is kept as a fallback')
+  assert.deepStrictEqual(merged[0].altSources, ['qq'])
+  assert.strictEqual(merged[0].altId, '0039MnYb0qxYhV', 'the qq songmid is kept as a fallback')
 })
 
 test('mergeSongs keeps different artists apart', () => {
   const netease = [{ id: '1', source: 'netease', name: '晴天', artists: 'RyaVocal' }]
-  const kuwo = [{ sourceId: '2', source: 'kuwo', name: '晴天', artists: '周杰伦' }]
+  const qq = [{ sourceId: '2', source: 'qq', name: '晴天', artists: '周杰伦' }]
 
-  assert.strictEqual(mergeSongs([netease, kuwo]).length, 2)
+  assert.strictEqual(mergeSongs([netease, qq]).length, 2)
 })
 
 test('dedupeKey ignores punctuation and case', () => {
@@ -238,35 +291,45 @@ test('dedupeKey ignores punctuation and case', () => {
   )
 })
 
-test('rankSongs mixes sources on one scale and honours an artist token', () => {
-  const songs = [
-    { id: 'n1', source: 'netease', name: '晴天 (女声版)', artists: 'GYBeat', pop: 100 },
-    { id: '', source: 'kuwo', sourceId: 'k1', name: '晴天', artists: '周杰伦', pop: 100 },
-  ]
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
 
-  const ranked = rankSongs(songs, '周杰伦 晴天')
-  assert.strictEqual(ranked[0].sourceId, 'k1', 'the kuwo original outranks the netease cover')
+test('SEARCH_SOURCES only contains netease and qq', () => {
+  assert.deepStrictEqual(SEARCH_SOURCES, ['netease', 'qq'])
 })
 
-test('rankSongs lifts the artist that owns most rows of the same title', () => {
-  // 真实案例：搜「稻香」，网易第一条是艺人「Lie」的搬运版（歌名精确匹配 +
-  // 热度满分），酷我那边周杰伦占了好几条。频次判据要把周杰伦顶上来。
+test('normalizeSources filters unknown names', () => {
+  assert.deepStrictEqual(normalizeSources('qq'), ['qq'])
+  assert.deepStrictEqual(normalizeSources('netease,qq'), ['netease', 'qq'])
+  assert.deepStrictEqual(normalizeSources(['QQ']), ['qq'], 'case insensitive')
+  assert.deepStrictEqual(normalizeSources('kuwo'), [], 'removed sources are rejected')
+  assert.deepStrictEqual(normalizeSources(''), [])
+  assert.deepStrictEqual(normalizeSources(null), [])
+})
+
+test('normalizeLimit clamps to [1, MAX_LIMIT] and falls back to the default', () => {
+  assert.strictEqual(normalizeLimit(undefined), DEFAULT_LIMIT)
+  assert.strictEqual(normalizeLimit('abc'), DEFAULT_LIMIT)
+  assert.strictEqual(normalizeLimit(0), DEFAULT_LIMIT)
+  assert.strictEqual(normalizeLimit(-5), DEFAULT_LIMIT)
+  assert.strictEqual(normalizeLimit(5), 5)
+  assert.strictEqual(normalizeLimit('7'), 7)
+  assert.strictEqual(normalizeLimit(999), MAX_LIMIT)
+  assert.strictEqual(normalizeLimit(3.9), 3)
+})
+
+test('rankSongs groups version suffixes when counting artist frequency', () => {
+  // 「稻香 (Live)」「稻香 (Demo)」「稻香 (童声版)」都是同一首歌的不同版本，
+  // 只有归到一组，才看得出周杰伦在这个歌名下反复出现。
   const songs = [
     { id: 'n1', source: 'netease', name: '稻香', artists: 'Lie', pop: 100 },
-    { sourceId: 'k1', source: 'kuwo', name: '稻香', artists: '周杰伦', pop: 100 },
-    { sourceId: 'k2', source: 'kuwo', name: '稻香', artists: '周杰伦、林俊杰', pop: 80 },
-    { sourceId: 'k3', source: 'kuwo', name: '稻香', artists: '周杰伦、派伟俊', pop: 70 },
+    { sourceId: 'q1', source: 'qq', name: '稻香', artists: '周杰伦', pop: 100 },
+    { sourceId: 'q2', source: 'qq', name: '稻香 (Live)', artists: '周杰伦', pop: 96 },
+    { sourceId: 'q3', source: 'qq', name: '稻香 (Demo)', artists: '周杰伦', pop: 92 },
+    { sourceId: 'q4', source: 'qq', name: '稻香 (童声版)', artists: '贝瓦儿歌', pop: 88 },
   ]
 
   const ranked = rankSongs(songs, '稻香')
-  assert.strictEqual(ranked[0].artists, '周杰伦', 'the repeated artist wins')
-})
-
-test('rankSongs leaves a single-artist-per-title result alone', () => {
-  // 频次全为 1 时不该扰动顺序（「孤勇者」这种各家只有一条的情况）
-  const songs = [
-    { id: 'a', source: 'netease', name: '孤勇者', artists: '陈奕迅', pop: 100 },
-    { id: 'b', source: 'netease', name: '孤勇者', artists: '哦漏', pop: 95 },
-  ]
-  assert.deepStrictEqual(rankSongs(songs, '孤勇者').map((s) => s.id), ['a', 'b'])
+  assert.strictEqual(ranked[0].artists, '周杰伦', 'the version-suffixed rows count towards 周杰伦')
 })

@@ -2,8 +2,9 @@ const axios = require('axios');
 const logger = require('./logger');
 const {
   normalizeLimit,
+  normalizeSources,
   parseSearchPayload,
-  parseKuwoPayload,
+  parseQQSearchPayload,
   rankSongs,
   mergeSongs,
   SEARCH_SOURCES,
@@ -19,12 +20,13 @@ const NETEASE_HEADERS = {
   Cookie: 'appver=2.0.2; os=pc',
 };
 
-// 酷我老接口（search.kuwo.cn/r.s）不校验 cookie/token，但必须带 UA，
-// 且必须带 vipver=1&show_copyright_off=1，否则首条会是 KTV 伴奏版。
-const KUWO_HEADERS = {
+// QQ 音乐的 client_search_cp 搜索接口不校验登录（实测无 cookie 可返回周杰伦全量），
+// 但必须带 referer 到 y.qq.com，否则会被拒。
+const QQ_HEADERS = {
   'User-Agent':
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-  Referer: 'http://www.kuwo.cn/',
+  Referer: 'https://y.qq.com/',
+  Origin: 'https://y.qq.com',
 };
 
 async function requestNeteaseSearch(url) {
@@ -36,8 +38,7 @@ async function requestNeteaseSearch(url) {
  * 按歌名/歌手搜索网易云曲库。
  *
  * 优先 cloudsearch（字段全、带专辑封面），失败或为空时降级到
- * search/get/web（老接口，字段少但更宽松）。两条都失败返回空数组，
- * 由调用方决定 404/200-空。
+ * search/get/web（老接口，字段少但更宽松）。两条都失败返回空数组。
  *
  * @param {string} keyword 关键词（歌名 / 歌手 / 歌名+歌手）
  * @param {unknown} [limit] 条数，默认 10，最大 30
@@ -49,7 +50,8 @@ async function searchSongs(keyword, limit) {
     return [];
   }
   const size = normalizeLimit(limit);
-  // 多取一些再本地重排，否则重排没有候选可用（接口最多 30 条）。
+  // 候选池要比 limit 大：单源内先重排一次，再由 searchAllSources 跨源统一
+  // 排序截断。这里不做 slice，否则频次判据看不到完整候选。
   const fetchSize = Math.min(Math.max(size * 3, size), 30);
   const query = encodeURIComponent(kw);
 
@@ -58,7 +60,7 @@ async function searchSongs(keyword, limit) {
       `https://music.163.com/api/cloudsearch/pc?s=${query}&type=1&limit=${fetchSize}&offset=0`
     );
     if (songs.length > 0) {
-      return rankSongs(songs, kw).slice(0, size);
+      return rankSongs(songs, kw);
     }
   } catch (error) {
     logger.error(`cloudsearch failed: ${(error && error.message) || error}`);
@@ -68,7 +70,7 @@ async function searchSongs(keyword, limit) {
     const songs = await requestNeteaseSearch(
       `https://music.163.com/api/search/get/web?s=${query}&type=1&limit=${fetchSize}&offset=0`
     );
-    return rankSongs(songs, kw).slice(0, size);
+    return rankSongs(songs, kw);
   } catch (error) {
     logger.error(`search/get/web failed: ${(error && error.message) || error}`);
     return [];
@@ -76,123 +78,96 @@ async function searchSongs(keyword, limit) {
 }
 
 /**
- * 按歌名/歌手搜索酷我曲库。
+ * 按歌名/歌手搜索 QQ 音乐曲库。
  *
- * 用途：网易没版权的歌（周杰伦、部分欧美/日韩）在网易库里检索不到，
- * 但酷我有完整曲库；这一路负责把那些歌「搜出来」，播放时由
- * src/resolve.js 用 rid 直接换直链，不经过网易 ID。
+ * 用途：网易没版权的歌（周杰伦等）在网易库里检索不到，QQ 音乐曲库是全的。
+ * 这一路负责把那些歌「搜出来」；播放时由 src/resolve.js 用 songmid 换直链。
  *
- * 两个 host（http / https）**并发**发起，谁先返回有效结果就用谁：
- * 实测 http 在国内 200ms、但 Vercel 美东节点会直接超时 6s；串行就会
- * 白白等一轮。并发竞速下最坏延迟仍是一个超时预算，好情况取最快那个。
+ * 用的是 client_search_cp（老搜索接口）：新版 musicu.fcg 的
+ * DoSearchForQQMusicDesktop 在无登录态下返回 code 2001 + 空列表，
+ * 而老接口不需要 cookie 就能搜到全量。
  *
  * @param {string} keyword
  * @param {unknown} [limit]
- * @param {{diagnostics?: Array<object>}} [options] 传入数组则记录每次尝试的结果
+ * @param {{diagnostics?: Array<object>}} [options] 传入数组则记录本次尝试的结果
  * @returns {Promise<Array<object>>}
  */
-async function searchKuwo(keyword, limit, options = {}) {
+async function searchQQ(keyword, limit, options = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) {
     return [];
   }
   const size = normalizeLimit(limit);
-  const fetchSize = Math.min(Math.max(size * 2, size), 30);
-  const query = encodeURIComponent(kw);
-  const path =
-    `/r.s?all=${query}&ft=music&itemset=web_2013&client=kt&pn=0&rn=${fetchSize}` +
-    '&rformat=json&encoding=utf8&vipver=1&show_copyright_off=1';
+  // 候选池要比 limit 大得多：QQ 是按相关度返回的，原版往往混在中间，而且
+  // 「晴天」这类歌会挂 7 个 DJ 版，候选太少的话降权后列表里还是全剩衍生版
+  // （实测只有 30 条候选时，前 5 条里有 3 条是 DJ/改编）。这里取 60 条。
+  const fetchSize = Math.min(Math.max(size * 8, 40), 60);
   const diagnostics = Array.isArray(options.diagnostics) ? options.diagnostics : null;
+  const url =
+    'https://c.y.qq.com/soso/fcgi-bin/client_search_cp' +
+    `?p=1&n=${fetchSize}&w=${encodeURIComponent(kw)}&format=json`;
 
-  const attempt = async (host) => {
-    const startedAt = Date.now();
-    try {
-      const response = await axios.get(host + path, {
-        headers: KUWO_HEADERS,
-        timeout: SEARCH_TIMEOUT_MS,
-        responseType: 'text',
-        transformResponse: [(data) => data],
-      });
-      const body = String(response.data || '');
-      const songs = parseKuwoPayload(body);
-      if (diagnostics) {
-        diagnostics.push({
-          host,
-          status: response.status,
-          elapsed: Date.now() - startedAt,
-          bodyLength: body.length,
-          parsed: songs.length,
-          bodyHead: body.slice(0, 160),
-        });
-      }
-      return songs;
-    } catch (error) {
-      const message = (error && error.message) || String(error);
-      logger.error(`kuwo search failed (${host}): ${message}`);
-      if (diagnostics) {
-        diagnostics.push({
-          host,
-          status: (error && error.response && error.response.status) || null,
-          elapsed: Date.now() - startedAt,
-          error: message,
-          code: (error && error.code) || null,
-        });
-      }
-      return [];
-    }
-  };
-
-  // 谁先拿到有效结果就用谁；两个都失败/为空则返回空数组。
-  const hosts = ['https://search.kuwo.cn', 'http://search.kuwo.cn'];
-  const songs = await new Promise((resolve) => {
-    let pendingCount = hosts.length;
-    let settled = false;
-    for (const host of hosts) {
-      attempt(host).then((list) => {
-        pendingCount -= 1;
-        if (settled) {
-          return;
-        }
-        if (list.length > 0) {
-          settled = true;
-          resolve(list);
-        } else if (pendingCount === 0) {
-          settled = true;
-          resolve([]);
-        }
+  const startedAt = Date.now();
+  try {
+    const response = await axios.get(url, {
+      headers: QQ_HEADERS,
+      timeout: SEARCH_TIMEOUT_MS,
+    });
+    const songs = parseQQSearchPayload(response.data);
+    if (diagnostics) {
+      diagnostics.push({
+        source: 'qq',
+        host: 'https://c.y.qq.com',
+        status: response.status,
+        elapsed: Date.now() - startedAt,
+        parsed: songs.length,
       });
     }
-  });
-
-  return songs.length > 0 ? rankSongs(songs, kw).slice(0, size) : [];
+    // 不在这里截断：交给 searchAllSources 合并所有源之后再统一排序截断，
+    // 否则频次判据看不到完整候选。
+    return songs;
+  } catch (error) {
+    const message = (error && error.message) || String(error);
+    logger.error(`qq search failed: ${message}`);
+    if (diagnostics) {
+      diagnostics.push({
+        source: 'qq',
+        host: 'https://c.y.qq.com',
+        status: (error && error.response && error.response.status) || null,
+        elapsed: Date.now() - startedAt,
+        error: message,
+        code: (error && error.code) || null,
+      });
+    }
+    return [];
+  }
 }
 
 /**
- * 多源搜索：并发请求网易 + 酷我，合并去重后统一排序。
+ * 多源搜索：并发请求网易 + QQ，合并去重后统一排序。
  *
  * @param {string} keyword
  * @param {unknown} [limit]
- * @param {{sources?: string[]}} [options] 只查指定源，默认全部
- * @returns {Promise<{songs: Array<object>, stats: Record<string, number>}>}
+ * @param {{sources?: string|string[]}} [options] 只查指定源，默认全部
+ * @returns {Promise<{songs: Array<object>, stats: Record<string, number>, diagnostics: Array<object>}>}
  */
 async function searchAllSources(keyword, limit, options = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) {
-    return { songs: [], stats: {} };
+    return { songs: [], stats: {}, diagnostics: [] };
   }
   const size = normalizeLimit(limit);
-  const wanted = Array.isArray(options.sources) && options.sources.length > 0
-    ? options.sources
-    : SEARCH_SOURCES;
+  const wanted = normalizeSources(options.sources);
+  const active = wanted.length > 0 ? wanted : SEARCH_SOURCES;
 
   const startedAt = Date.now();
   const diagnostics = [];
   const jobs = [];
-  if (wanted.includes('netease')) {
+  if (active.includes('netease')) {
     jobs.push(searchSongs(kw, size).then((songs) => ['netease', songs]));
   }
-  if (wanted.includes('kuwo')) {
-    jobs.push(searchKuwo(kw, size, { diagnostics }).then((songs) => ['kuwo', songs]));
+  if (active.includes('qq')) {
+    jobs.push(searchQQ(kw, size, { diagnostics }).then((songs) => ['qq', songs]));
   }
 
   const settled = await Promise.all(
@@ -222,7 +197,7 @@ async function searchAllSources(keyword, limit, options = {}) {
 
 module.exports = {
   searchSongs,
-  searchKuwo,
+  searchQQ,
   searchAllSources,
   SEARCH_TIMEOUT_MS,
   SEARCH_SOURCES,
