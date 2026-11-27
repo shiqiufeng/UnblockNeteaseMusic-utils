@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const { matchID, getAvailableModules, getMusicPlatforms } = require('./src/match');
 const { searchAllSources, SEARCH_SOURCES } = require('./src/search');
-const { resolveBySource, SUPPORTED_SOURCES } = require('./src/resolve');
+const { resolveBySource, SUPPORTED_SOURCES, TRACK_SOURCES } = require('./src/resolve');
 const logger = require('./src/logger');
 
 // 读取package.json获取版本号
@@ -36,9 +36,12 @@ app.get('/inner/modules', (req, res) => {
         modules: getAvailableModules(),
         // unm 内部可选的平台：前端「在线测试」用它渲染 QQ/酷狗/酷我等选项
         platforms: getMusicPlatforms(),
-        // 搜索源（/search）与可直接换直链的非网易源（/resolve）
+        // 搜索源（/search）
         searchSources: SEARCH_SOURCES,
-        resolveSources: SUPPORTED_SOURCES
+        // /resolve 实际出链的第三方曲库（播放不走 QQ/网易本体）
+        resolveSources: TRACK_SOURCES,
+        // 兜底源：只有第三方曲库全部未命中且配了 QQ_COOKIE 时才会用到
+        fallbackSources: SUPPORTED_SOURCES
       }
     });
   } catch (error) {
@@ -108,22 +111,41 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 非网易源换直链：QQ songmid -> 直链。
-// 网易没版权的歌在 /search 里标记 source=qq，前端点试听打这个接口。
+// 把搜到的歌换成可播放直链。
+//
+// 播放不走 QQ 音乐本体：QQ 只负责「搜到这首歌」，真正的音频从
+// 第三方曲库（bodian / kuwo）按「歌名 + 歌手 + 时长」取 —— 这样
+// 不需要 QQ 登录态，也不需要会员。
+//
+// 必带 name（歌名）与 artists（歌手），duration 能带就带：
+// 第三方源用它做时长匹配（相差 5s 内），缺失会退化成「取搜索结果第一条」。
 app.get('/resolve', async (req, res) => {
   const source = req.query.source;
   const id = req.query.id || req.query.mid || req.query.rid;
+  const name = req.query.name || req.query.title;
+  const artists = req.query.artists || req.query.artist;
 
   if (!source) {
     return res.json({ code: 400, message: 'Missing source parameter', data: null });
   }
-  if (!id) {
-    return res.json({ code: 400, message: 'Missing id parameter', data: null });
+  // 新链路靠元数据取链，id 不再是必要条件（网易/QQ 的 id 只用于兜底）
+  if (!name && !id) {
+    return res.json({
+      code: 400,
+      message: 'Missing name parameter (歌名) — 播放需要歌名与歌手来匹配第三方曲库',
+      data: null
+    });
   }
 
   try {
-    // mediaId：QQ 拼 vkey 文件名要用 media_mid，和 songmid 可能不同
-    const result = await resolveBySource(source, id, { mediaId: req.query.mediaId });
+    const result = await resolveBySource(source, id, {
+      // mediaId：QQ 拼 vkey 文件名要用 media_mid，和 songmid 可能不同
+      mediaId: req.query.mediaId,
+      name,
+      artists,
+      duration: req.query.duration,
+      keyword: req.query.keyword,
+    });
     if (!result.ok) {
       return res.json({ code: 500, message: result.message, data: null });
     }
@@ -132,8 +154,13 @@ app.get('/resolve', async (req, res) => {
       message: 'success',
       data: {
         url: result.url,
+        // 实际出链的音源（bodian / kuwo / qq）
         source: result.source,
         platform: result.source,
+        // 搜索来源，便于前端区分「QQ 搜到的」和「第三方出的链」
+        searchedBy: String(source),
+        // 实际命中的曲库条目（歌名/歌手/时长/匹配分），便于核对有没有选错歌
+        matched: result.matched || null,
         quality: result.quality,
         bitrate: result.bitrate,
         format: result.format

@@ -103,7 +103,11 @@ curl "http://localhost:3000/search?keyword=晴天&sources=qq"
 | 来源 | 返回的 id | 播放方式 |
 |---|---|---|
 | `netease` | 网易云歌曲 ID | `/match?id=<id>`（走 unm 全平台音源） |
-| `qq` | `id` 为空，`sourceId` 是 QQ 的 `songmid` | `/resolve?source=qq&id=<songmid>&mediaId=<media_mid>`（直接换直链，需 `QQ_COOKIE`） |
+| `qq` | `id` 为空，`sourceId` 是 QQ 的 `songmid` | `/resolve?source=qq&name=<歌名>&artists=<歌手>&duration=<毫秒>`（按元数据从第三方曲库取链） |
+
+> **注意：QQ 只用来「搜」，不用来「播」**。`/resolve` 不读 QQ 的音频地址，
+> 而是拿搜到的歌名 + 歌手 + 时长去 bodian / kuwo 曲库匹配同一条，取那边的直链。
+> 所以**完全不需要 QQ 登录态、不需要会员**。
 
 响应里的 `source` 字段标明来源，`id` 非空的可直接喂给 `/match`：
 
@@ -159,48 +163,68 @@ curl "http://localhost:3000/search?keyword=晴天&sources=qq"
 - 伴奏 / KTV / 铃声 / 纯音乐等衍生版本会降权（除非关键词里自己带了这些词）。
 - 同一首歌（歌名 + 前两位艺人相同）在两个源都出现时只保留一条，优先保留 `netease`（有 ID 能走全平台音源），另一条记在 `altSources` / `altId` 里。
 
-### 非网易源换直链
+### 按元数据换直链（第三方曲库）
+
+QQ 音乐只当**搜索源**，播放不走 QQ 本体 —— 拿搜到的歌名、歌手、时长去
+第三方曲库（`bodian` / `kuwo`）匹配同一首，取那边的直链。
+所以**不需要 QQ 登录态，也不需要任何会员**。
 
 ```bash
-curl "http://localhost:3000/resolve?source=qq&id=0039MnYb0qxYhV&mediaId=003Qui1q2u1Zho"
+curl "http://localhost:3000/resolve?source=qq&name=晴天&artists=周杰伦&duration=269000"
 ```
 
 **请求参数：**
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `source` | string | ✅ | 平台名，目前支持 `qq` |
-| `id` | string | ✅ | QQ 音乐的 `songmid`（如 `0039MnYb0qxYhV`） |
-| `mediaId` | string | ❌ | QQ 的 `media_mid`。**拼 vkey 文件名用，和 songmid 不一定相同**，不传则用 id |
+| `source` | string | ✅ | 搜索来源（`qq` / `netease`），只影响兜底分支 |
+| `name` | string | ✅ | 歌名（也可用 `title`） |
+| `artists` | string | ✅ | 歌手，多个用 `、` 或 `,` 分隔（也可用 `artist`） |
+| `duration` | number | ❌ | 时长（毫秒）。**强烈建议带上** —— 第三方源用它区分原版 / Live / 翻唱 |
+| `id` | string | ❌ | 平台歌曲 id，仅在第三方全部未命中时作为 QQ 兜底用 |
+| `mediaId` | string | ❌ | QQ 的 `media_mid`，仅 vkey 兜底时用 |
 
 ```json
 {
   "code": 200,
   "message": "success",
   "data": {
-    "url": "http://ws.stream.qqmusic.qq.com/M5000039MnYb0qxYhV003Qui1q2u1Zho.mp3?...",
-    "source": "qq",
-    "platform": "qq",
+    "url": "http://bd-er.kuwo.cn/xxx/resource/30106/trackmedia/M800000bYDlc2XxKLs.mp3?from=bodian",
+    "source": "bodian",
+    "searchedBy": "qq",
+    "matched": { "rid": "228908", "name": "晴天", "artist": "周杰伦", "score": 205 },
     "quality": "full",
-    "bitrate": 128,
+    "bitrate": null,
     "format": "mp3"
   }
 }
 ```
 
-**需要登录态**：QQ 的 `vkey.GetVkeyServer/CgiGetVkey` 接口在无 cookie 时返回
-`retcode 104009` / `msg "invalidq"`，`midurlinfo[].purl` 为空。此时本接口返回 500 并说明原因：
+`source` 是**实际出链的曲库**（`bodian` / `kuwo`），`searchedBy` 是搜索来源，
+`matched` 是命中的曲库条目与匹配分，便于核对有没有选错歌。
 
-```json
-{
-  "code": 500,
-  "message": "QQ 音乐直链需要登录态：当前未配置 QQ_COOKIE，vkey 接口返回空 purl。在环境变量里配置 QQ_COOKIE（浏览器登录 y.qq.com 后复制完整 Cookie，需含 uin / qqmusic_key / qqrefresh_token）后即可播放。",
-  "data": null
-}
-```
+**匹配规则（找不准就返回 500，绝不随便播一首）**
 
-配置 `QQ_COOKIE` 后即可正常出链。搜索不依赖 cookie，所以即使不配，**也能搜到歌**，
-只是点试听会得到上面这条明确提示，而不是静默失败。
+1. 用「歌手 + 歌名」搜酷我综合搜索（`rformat=json&searchapi=6&mobi=1`，返回合法 JSON）。
+2. 对每条候选打分：
+   - 歌名精确 100 / 剥版本后缀后精确 70 / 前缀 45 / 包含 25，**完全不像直接判死**
+   - 歌手拆项后**精确**比较，全中 +60，全不符 −20（`周杰伦.` 这类搬运号不撞本尊）
+   - 时长差 ≤2s +45，≤5s +25，>60s −25
+   - 伴奏 / KTV / 铃声 / DJ / 变速降 30~50 分（关键词自己带了就不降）
+3. 最高分低于 **60** 阈值就判定「没找到」，返回 500 并说明原因。
+
+> 这一层是必须的：SDK 自带的 `select()` 在没匹配上时会直接 `return list[0]`，
+> 于是搜一个不存在的歌名也会播出一首完全无关的音频。本项目用自己的打分 + 阈值替代。
+
+**实测**（歌名 + 歌手 + 时长，全部命中且是完整音频）：
+
+| 查询 | 出链 | 命中 | 大小 | 耗时 |
+|---|---|---|---|---|
+| 晴天 / 周杰伦 | bodian | 晴天 / 周杰伦 | 10.3MB | 430ms |
+| 稻香 / 周杰伦 | bodian | 稻香 / 周杰伦 | 8.5MB | 274ms |
+| 孤勇者 / 陈奕迅 | bodian | 孤勇者 / 陈奕迅 | 9.8MB | 203ms |
+| 起风了 / 买辣椒也用券 | bodian | 起风了 / 买辣椒也用券 | 12.4MB | 197ms |
+| `zzzzqqqqxxxx1234` | — | 未匹配 | — | 63ms 返回 500 |
 
 ### 获取音乐链接
 
@@ -239,7 +263,7 @@ curl -X POST http://localhost:3000/match \
 |----------|------|----------|
 | `bodian` | 网易云（bodian） | ✅ 默认首选，出链稳定（~700ms） |
 | `kuwo` | 酷我音乐 | ✅ 出链稳定（~800ms），VIP 曲覆盖好 |
-| `qq` | QQ 音乐 | ⚠️ 需配置 `QQ_COOKIE`，否则取不到直链 |
+| `qq` | QQ 音乐 | ✅ 搜索不需要登录态；播放走第三方曲库，同样不需要 |
 | `kugou` | 酷狗音乐 | ⚠️ 上游 `trackercdn` 接口普遍返回 `30020` |
 | `migu` | 咪咕音乐 | ⚠️ 部分曲目可用 |
 | `pyncmd` | 第三方网易云代理 | ⚠️ 时好时坏 |
@@ -282,13 +306,14 @@ GET /inner/modules
       { "id": "qq", "name": "QQ 音乐", "note": "部分曲目需上游登录态，可能为空" }
     ],
     "searchSources": ["netease", "qq"],
-    "resolveSources": ["qq"]
+    "resolveSources": ["bodian", "kuwo"],
+    "fallbackSources": ["qq"]
   }
 }
 ```
 
 `modules` 已按尝试优先级排序（`unm` 在最前）；`platforms` 是 `unm` 可指定的底层平台，供前端渲染选择框；
-`searchSources` 是 `/search` 的搜索源，`resolveSources` 是 `/resolve` 支持直接换直链的非网易源。
+`searchSources` 是 `/search` 的搜索源；`resolveSources` 是 `/resolve` 实际出链的第三方曲库（按尝试优先级排序）；`fallbackSources` 是第三方全部未命中时的兜底源（需 `QQ_COOKIE`）。
 
 #### 获取版本信息
 
@@ -325,7 +350,13 @@ const { songs, stats } = await searchAllSources('周杰伦 晴天', 10);
 // songs[0] = { source: 'qq', sourceId: '0039MnYb0qxYhV', name: '晴天', artists: '周杰伦', ... }
 
 // 非网易源换直链
-const playable = await resolveBySource('qq', '0039MnYb0qxYhV', { mediaId: '003Qui1q2u1Zho' });
+// QQ 只用来搜，播放走第三方曲库（不需要登录态）
+const playable = await resolveBySource('qq', null, {
+  name: '晴天',
+  artists: '周杰伦',
+  duration: 269000,
+});
+// { ok: true, url: 'http://bd-er.kuwo.cn/...', source: 'bodian', quality: 'full' }
 
 console.log(result);
 // { code: 200, data: { url: "..." } }
@@ -342,7 +373,7 @@ console.log(result);
 |------|--------|------|
 | `PORT` | 3000 | 服务监听端口 |
 | `NODE_ENV` | - | 运行环境（production/development） |
-| `QQ_COOKIE` | - | 可选。QQ 音乐网页版 Cookie（需含 `uin`、`qqmusic_key`、`qqrefresh_token`）。不配置时 `platform=qq` 仍会尝试，但通常取不到直链 |
+| `QQ_COOKIE` | - | **通常不需要**。只在「第三方曲库全部未命中、要退回 QQ vkey 兜底」时才用到（需含 `uin`、`qqmusic_key`、`qqrefresh_token`）。搜索与正常播放都不依赖它 |
 | `UNBLOCK_MODULE_TIMEOUT_MS` | 5000 | 单个音源模块的超时（毫秒，范围 100~30000，可用 `.env` 覆盖）。所有模块**同时**发起请求（最多并发 7 个），命中即取消其余请求；最坏延迟 ≈ 该超时预算（高优先级源挂起时会占满预算），而不是各模块耗时之和 |
 
 ### 命令行选项

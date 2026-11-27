@@ -103,7 +103,7 @@
         <li><a href="/match?id=2756058128" target="_blank">GET /match - 获取音乐链接（自动音源）</a></li>
         <li><a href="/search?keyword=%E6%99%B4%E5%A4%A9&limit=10" target="_blank">GET /search?keyword=晴天 - 多源搜索（网易 + QQ 音乐，合并去重）</a></li>
         <li><a href="/search?keyword=%E5%91%A8%E6%9D%B0%E4%BC%A6%20%E6%99%B4%E5%A4%A9&limit=10" target="_blank">GET /search?keyword=周杰伦 晴天 - 验证网易无版权歌曲可从 QQ 音乐搜到</a></li>
-        <li><a href="/resolve?source=qq&id=0039MnYb0qxYhV&mediaId=003Qui1q2u1Zho" target="_blank">GET /resolve?source=qq&id=&lt;songmid&gt; - QQ 音乐 songmid 转播放直链（需 QQ_COOKIE）</a></li>
+        <li><a href="/resolve?source=qq&name=%E6%99%B4%E5%A4%A9&artists=%E5%91%A8%E6%9D%B0%E4%BC%A6&duration=269000" target="_blank">GET /resolve?source=qq&amp;name=晴天&amp;artists=周杰伦 - 按歌名+歌手从第三方曲库取直链（不需要 QQ 登录态）</a></li>
         <li><a id="api-example-link" href="/match?id=2756058128&source=unm&platform=qq" target="_blank">GET /match?source=unm&platform=qq - 指定平台（QQ 音乐）</a></li>
         <li><a href="/match?id=2756058128&source=unm&platform=kuwo" target="_blank">GET /match?source=unm&platform=kuwo - 指定平台（酷我）</a></li>
         <li><a href="/match?id=2756058128&source=unm&platform=kugou" target="_blank">GET /match?source=unm&platform=kugou - 指定平台（酷狗）</a></li>
@@ -439,21 +439,32 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
       return source || '未知';
     }
 
-    // 非网易源（QQ 音乐）：没有网易 ID，直接用 songmid 换直链播放
+    // 第三方源播放：QQ 只负责搜到这首歌，音频从 bodian/kuwo 按元数据取。
+    // 所以必须把歌名、歌手、时长一起传过去 —— 靠它们匹配曲库里的同一条。
     function runResolve(song) {
       var resultDiv = document.getElementById('test-result');
-      var srcName = sourceLabel(song.source || 'qq');
-      resultDiv.innerHTML = '<span style="color: var(--muted);">正在解析 ' + srcName + ' 直链...</span>';
+      var searchedBy = sourceLabel(song.source || 'qq');
+      resultDiv.innerHTML = '<span style="color: var(--muted);">正在从第三方曲库取「' +
+        escapeHtml(song.name) + '」的直链...</span>';
       resultDiv.style.display = 'block';
 
-      var url = '/resolve?source=' + encodeURIComponent(song.source || 'qq') +
-        '&id=' + encodeURIComponent(song.sourceId || song.id);
-      // QQ 拼 vkey 文件名要用 media_mid，和 songmid 不一定相同
+      var params = [
+        'source=' + encodeURIComponent(song.source || 'qq'),
+        'name=' + encodeURIComponent(song.name || ''),
+        'artists=' + encodeURIComponent(song.artists || '')
+      ];
+      if (song.duration) {
+        params.push('duration=' + encodeURIComponent(song.duration));
+      }
+      // id / mediaId 只作为 QQ vkey 兜底用，主链路不依赖
+      if (song.sourceId || song.id) {
+        params.push('id=' + encodeURIComponent(song.sourceId || song.id));
+      }
       if (song.mediaId) {
-        url += '&mediaId=' + encodeURIComponent(song.mediaId);
+        params.push('mediaId=' + encodeURIComponent(song.mediaId));
       }
 
-      fetch(url)
+      fetch('/resolve?' + params.join('&'))
         .then(function(r) { return r.json(); })
         .then(function(data) {
           if (data.code === 200 && data.data && data.data.url) {
@@ -463,11 +474,11 @@ const result = await matchID('歌曲ID', '音源模块名（可选）');</code><
               qualityNote = ' · ' + d.bitrate + 'kbps' + (d.format ? ' ' + d.format : '');
             }
             renderPlayer(resultDiv, d.url, song,
-              srcName + '（' + d.source + '）', ' · 直链，未经过网易' + qualityNote);
+              searchedBy + ' 搜到 · ' + (d.source || '第三方') + ' 出链',
+              ' · 音频来自第三方曲库，未经过 QQ/网易' + qualityNote);
           } else {
-            // 例如 QQ 未配 cookie 时 purl 为空，这里会显示可操作的原因
             resultDiv.innerHTML = '<span style="color: var(--accent);">' +
-              escapeHtml(data.message || srcName + ' 直链解析失败') + '</span>';
+              escapeHtml(data.message || '第三方曲库未取到直链') + '</span>';
           }
         })
         .catch(function(err) {
