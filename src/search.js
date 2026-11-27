@@ -84,9 +84,10 @@ async function searchSongs(keyword, limit) {
  *
  * @param {string} keyword
  * @param {unknown} [limit]
+ * @param {{diagnostics?: Array<object>}} [options] 传入数组则记录每次尝试的结果
  * @returns {Promise<Array<object>>}
  */
-async function searchKuwo(keyword, limit) {
+async function searchKuwo(keyword, limit, options = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) {
     return [];
@@ -97,8 +98,10 @@ async function searchKuwo(keyword, limit) {
   const path =
     `/r.s?all=${query}&ft=music&itemset=web_2013&client=kt&pn=0&rn=${fetchSize}` +
     '&rformat=json&encoding=utf8&vipver=1&show_copyright_off=1';
+  const diagnostics = Array.isArray(options.diagnostics) ? options.diagnostics : null;
 
   for (const host of ['http://search.kuwo.cn', 'https://search.kuwo.cn']) {
+    const startedAt = Date.now();
     try {
       const response = await axios.get(host + path, {
         headers: KUWO_HEADERS,
@@ -106,12 +109,33 @@ async function searchKuwo(keyword, limit) {
         responseType: 'text',
         transformResponse: [(data) => data],
       });
-      const songs = parseKuwoPayload(response.data);
+      const body = String(response.data || '');
+      const songs = parseKuwoPayload(body);
+      if (diagnostics) {
+        diagnostics.push({
+          host,
+          status: response.status,
+          elapsed: Date.now() - startedAt,
+          bodyLength: body.length,
+          parsed: songs.length,
+          bodyHead: body.slice(0, 160),
+        });
+      }
       if (songs.length > 0) {
         return rankSongs(songs, kw).slice(0, size);
       }
     } catch (error) {
-      logger.error(`kuwo search failed (${host}): ${(error && error.message) || error}`);
+      const message = (error && error.message) || String(error);
+      logger.error(`kuwo search failed (${host}): ${message}`);
+      if (diagnostics) {
+        diagnostics.push({
+          host,
+          status: (error && error.response && error.response.status) || null,
+          elapsed: Date.now() - startedAt,
+          error: message,
+          code: (error && error.code) || null,
+        });
+      }
     }
   }
 
@@ -137,12 +161,13 @@ async function searchAllSources(keyword, limit, options = {}) {
     : SEARCH_SOURCES;
 
   const startedAt = Date.now();
+  const diagnostics = [];
   const jobs = [];
   if (wanted.includes('netease')) {
     jobs.push(searchSongs(kw, size).then((songs) => ['netease', songs]));
   }
   if (wanted.includes('kuwo')) {
-    jobs.push(searchKuwo(kw, size).then((songs) => ['kuwo', songs]));
+    jobs.push(searchKuwo(kw, size, { diagnostics }).then((songs) => ['kuwo', songs]));
   }
 
   const settled = await Promise.all(
@@ -167,7 +192,7 @@ async function searchAllSources(keyword, limit, options = {}) {
       `in ${Date.now() - startedAt}ms`
   );
 
-  return { songs: ranked.slice(0, size), stats };
+  return { songs: ranked.slice(0, size), stats, diagnostics };
 }
 
 module.exports = {

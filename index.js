@@ -82,17 +82,22 @@ app.get('/search', async (req, res) => {
     .filter((item) => SEARCH_SOURCES.includes(item));
 
   try {
-    const { songs, stats } = await searchAllSources(keyword, req.query.limit, { sources });
+    const { songs, stats, diagnostics } = await searchAllSources(keyword, req.query.limit, { sources });
+    const payload = {
+      keyword: String(keyword),
+      total: songs.length,
+      sources: sources.length > 0 ? sources : SEARCH_SOURCES,
+      stats,
+      songs
+    };
+    // ?debug=1 时附上每个源的请求明细，用于排查线上（如海外节点）取不到数据
+    if (String(req.query.debug || '') === '1') {
+      payload.diagnostics = diagnostics;
+    }
     res.json({
       code: 200,
       message: 'success',
-      data: {
-        keyword: String(keyword),
-        total: songs.length,
-        sources: sources.length > 0 ? sources : SEARCH_SOURCES,
-        stats,
-        songs
-      }
+      data: payload
     });
   } catch (error) {
     res.json({
