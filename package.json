@@ -1,12 +1,13 @@
 {
   "name": "@neteasecloudmusicapienhanced/unblockmusic-utils",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "⚙️A unlock music tool for NeteaseCloudMusicApiEnhanced.",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test": "node test.js"
+    "test": "node test.js",
+    "test:unit": "node --test test/match.test.js test/match-process-exit.test.js"
   },
   "repository": {
     "type": "git",
@@ -22,7 +23,7 @@
   "author": "unblockmusic-utils",
   "license": "MIT",
   "dependencies": {
-    "@unblockneteasemusic/server": "^0.28.0",
+    "@unblockneteasemusic/server": "^0.29.0",
     "axios": "^1.16.1",
     "dotenv": "^17.4.2",
     "express": "^4.22.2",
