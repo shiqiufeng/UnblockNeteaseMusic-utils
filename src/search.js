@@ -82,6 +82,10 @@ async function searchSongs(keyword, limit) {
  * 但酷我有完整曲库；这一路负责把那些歌「搜出来」，播放时由
  * src/resolve.js 用 rid 直接换直链，不经过网易 ID。
  *
+ * 两个 host（http / https）**并发**发起，谁先返回有效结果就用谁：
+ * 实测 http 在国内 200ms、但 Vercel 美东节点会直接超时 6s；串行就会
+ * 白白等一轮。并发竞速下最坏延迟仍是一个超时预算，好情况取最快那个。
+ *
  * @param {string} keyword
  * @param {unknown} [limit]
  * @param {{diagnostics?: Array<object>}} [options] 传入数组则记录每次尝试的结果
@@ -100,7 +104,7 @@ async function searchKuwo(keyword, limit, options = {}) {
     '&rformat=json&encoding=utf8&vipver=1&show_copyright_off=1';
   const diagnostics = Array.isArray(options.diagnostics) ? options.diagnostics : null;
 
-  for (const host of ['http://search.kuwo.cn', 'https://search.kuwo.cn']) {
+  const attempt = async (host) => {
     const startedAt = Date.now();
     try {
       const response = await axios.get(host + path, {
@@ -121,9 +125,7 @@ async function searchKuwo(keyword, limit, options = {}) {
           bodyHead: body.slice(0, 160),
         });
       }
-      if (songs.length > 0) {
-        return rankSongs(songs, kw).slice(0, size);
-      }
+      return songs;
     } catch (error) {
       const message = (error && error.message) || String(error);
       logger.error(`kuwo search failed (${host}): ${message}`);
@@ -136,10 +138,33 @@ async function searchKuwo(keyword, limit, options = {}) {
           code: (error && error.code) || null,
         });
       }
+      return [];
     }
-  }
+  };
 
-  return [];
+  // 谁先拿到有效结果就用谁；两个都失败/为空则返回空数组。
+  const hosts = ['https://search.kuwo.cn', 'http://search.kuwo.cn'];
+  const songs = await new Promise((resolve) => {
+    let pendingCount = hosts.length;
+    let settled = false;
+    for (const host of hosts) {
+      attempt(host).then((list) => {
+        pendingCount -= 1;
+        if (settled) {
+          return;
+        }
+        if (list.length > 0) {
+          settled = true;
+          resolve(list);
+        } else if (pendingCount === 0) {
+          settled = true;
+          resolve([]);
+        }
+      });
+    }
+  });
+
+  return songs.length > 0 ? rankSongs(songs, kw).slice(0, size) : [];
 }
 
 /**
