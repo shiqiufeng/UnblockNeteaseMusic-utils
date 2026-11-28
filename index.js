@@ -10,8 +10,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { matchID, getAvailableModules, getMusicPlatforms } = require('./src/match');
-const { searchAllSources, SEARCH_SOURCES } = require('./src/search');
-const { resolveBySource, SUPPORTED_SOURCES, TRACK_SOURCES } = require('./src/resolve');
+const { searchSongs, SEARCH_SOURCES } = require('./src/search');
 const logger = require('./src/logger');
 
 // 读取package.json获取版本号
@@ -36,12 +35,8 @@ app.get('/inner/modules', (req, res) => {
         modules: getAvailableModules(),
         // unm 内部可选的平台：前端「在线测试」用它渲染 QQ/酷狗/酷我等选项
         platforms: getMusicPlatforms(),
-        // 搜索源（/search）
-        searchSources: SEARCH_SOURCES,
-        // /resolve 实际出链的第三方曲库（播放不走 QQ/网易本体）
-        resolveSources: TRACK_SOURCES,
-        // 兜底源：只有第三方曲库全部未命中且配了 QQ_COOKIE 时才会用到
-        fallbackSources: SUPPORTED_SOURCES
+        // 搜索源（/search）——只有网易云一家
+        searchSources: SEARCH_SOURCES
       }
     });
   } catch (error) {
@@ -65,8 +60,7 @@ app.get('/inner/version', (req, res) => {
   });
 });
 
-// 按歌名/歌手搜索，前端「在线测试」用它把关键词换成可播放的歌曲
-// 默认走多源（网易 + QQ 音乐）：网易没版权的歌（周杰伦等）从 QQ 补上。
+// 按歌名/歌手搜索，前端「在线测试」用它把关键词换成歌曲 ID
 app.get('/search', async (req, res) => {
   const keyword = req.query.keyword || req.query.q || req.query.s;
   if (!keyword || !String(keyword).trim()) {
@@ -77,30 +71,16 @@ app.get('/search', async (req, res) => {
     });
   }
 
-  // ?sources=netease / ?sources=qq / ?sources=netease,qq，默认两个都查
-  const rawSources = req.query.sources || req.query.source;
-  const sources = String(rawSources || '')
-    .split(',')
-    .map((item) => item.trim().toLowerCase())
-    .filter((item) => SEARCH_SOURCES.includes(item));
-
   try {
-    const { songs, stats, diagnostics } = await searchAllSources(keyword, req.query.limit, { sources });
-    const payload = {
-      keyword: String(keyword),
-      total: songs.length,
-      sources: sources.length > 0 ? sources : SEARCH_SOURCES,
-      stats,
-      songs
-    };
-    // ?debug=1 时附上每个源的请求明细，用于排查线上（如海外节点）取不到数据
-    if (String(req.query.debug || '') === '1') {
-      payload.diagnostics = diagnostics;
-    }
+    const songs = await searchSongs(keyword, req.query.limit);
     res.json({
       code: 200,
       message: 'success',
-      data: payload
+      data: {
+        keyword: String(keyword),
+        total: songs.length,
+        songs
+      }
     });
   } catch (error) {
     res.json({
@@ -111,65 +91,6 @@ app.get('/search', async (req, res) => {
   }
 });
 
-// 把搜到的歌换成可播放直链。
-//
-// 播放不走 QQ 音乐本体：QQ 只负责「搜到这首歌」，真正的音频从
-// 第三方曲库（bodian / kuwo）按「歌名 + 歌手 + 时长」取 —— 这样
-// 不需要 QQ 登录态，也不需要会员。
-//
-// 必带 name（歌名）与 artists（歌手），duration 能带就带：
-// 第三方源用它做时长匹配（相差 5s 内），缺失会退化成「取搜索结果第一条」。
-app.get('/resolve', async (req, res) => {
-  const source = req.query.source;
-  const id = req.query.id || req.query.mid || req.query.rid;
-  const name = req.query.name || req.query.title;
-  const artists = req.query.artists || req.query.artist;
-
-  if (!source) {
-    return res.json({ code: 400, message: 'Missing source parameter', data: null });
-  }
-  // 新链路靠元数据取链，id 不再是必要条件（网易/QQ 的 id 只用于兜底）
-  if (!name && !id) {
-    return res.json({
-      code: 400,
-      message: 'Missing name parameter (歌名) — 播放需要歌名与歌手来匹配第三方曲库',
-      data: null
-    });
-  }
-
-  try {
-    const result = await resolveBySource(source, id, {
-      // mediaId：QQ 拼 vkey 文件名要用 media_mid，和 songmid 可能不同
-      mediaId: req.query.mediaId,
-      name,
-      artists,
-      duration: req.query.duration,
-      keyword: req.query.keyword,
-    });
-    if (!result.ok) {
-      return res.json({ code: 500, message: result.message, data: null });
-    }
-    res.json({
-      code: 200,
-      message: 'success',
-      data: {
-        url: result.url,
-        // 实际出链的音源（bodian / kuwo / qq）
-        source: result.source,
-        platform: result.source,
-        // 搜索来源，便于前端区分「QQ 搜到的」和「第三方出的链」
-        searchedBy: String(source),
-        // 实际命中的曲库条目（歌名/歌手/时长/匹配分），便于核对有没有选错歌
-        matched: result.matched || null,
-        quality: result.quality,
-        bitrate: result.bitrate,
-        format: result.format
-      }
-    });
-  } catch (error) {
-    res.json({ code: 500, message: error.message, data: null });
-  }
-});
 
 app.get('/match', async (req, res) => {
   const id = req.query.id;
