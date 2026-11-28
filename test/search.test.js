@@ -1,4 +1,4 @@
-// Hermetic unit tests for src/search.js
+// Hermetic unit tests for the pure helpers in src/search-parse.js
 //
 // Run with: npm run test:unit
 //
@@ -14,7 +14,7 @@ const {
   normalizeLimit,
   DEFAULT_LIMIT,
   MAX_LIMIT,
-} = require('../src/search')
+} = require('../src/search-parse')
 
 // A trimmed copy of a real cloudsearch/pc response.
 const cloudsearchPayload = {
